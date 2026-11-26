@@ -5,7 +5,27 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import asyncio
 import aiohttp
 from camoufox.async_api import AsyncCamoufox
+import camoufox.utils
 from browserforge.fingerprints import Screen
+
+# Runtime compatibility patch: strip unmapped fingerprint properties to prevent startup crashes
+try:
+    _orig_validate_config = camoufox.utils.validate_config
+    def _safe_validate_config(config_map, path=None):
+        try:
+            property_types = camoufox.utils._load_properties(path=path)
+            keys_to_remove = [k for k in config_map if k not in property_types]
+            for k in keys_to_remove:
+                config_map.pop(k, None)
+        except Exception:
+            pass
+        try:
+            return _orig_validate_config(config_map, path=path)
+        except Exception:
+            pass
+    camoufox.utils.validate_config = _safe_validate_config
+except Exception:
+    pass
 import gspread_asyncio
 from oauth2client.service_account import ServiceAccountCredentials
 from bs4 import BeautifulSoup

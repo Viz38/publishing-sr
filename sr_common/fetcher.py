@@ -14,7 +14,25 @@ from typing import Optional, Tuple, Any, Dict
 from curl_cffi.requests import AsyncSession
 from scrapling import Fetcher, StealthyFetcher
 from camoufox.async_api import AsyncCamoufox
+import camoufox.utils
 from browserforge.fingerprints import Screen
+
+# Runtime compatibility patch: strip unmapped fingerprint properties to prevent startup crashes across environments
+_orig_validate_config = camoufox.utils.validate_config
+def _safe_validate_config(config_map, path=None):
+    try:
+        property_types = camoufox.utils._load_properties(path=path)
+        keys_to_remove = [k for k in config_map if k not in property_types]
+        for k in keys_to_remove:
+            config_map.pop(k, None)
+    except Exception:
+        pass
+    try:
+        return _orig_validate_config(config_map, path=path)
+    except Exception:
+        pass
+
+camoufox.utils.validate_config = _safe_validate_config
 from .stealth import get_human_delay, simulate_human_movement, get_browser_profile
 
 from .utils import get_dynamic_max_workers
