@@ -227,7 +227,7 @@ async def call_nvidia_nim_api(
         "temperature": temperature,
         "stream": False,
         "chat_template_kwargs": {
-            "enable_thinking": True
+            "enable_thinking": False
         }
     }
 
