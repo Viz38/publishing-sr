@@ -256,6 +256,12 @@ async def process_domain_stage1(browser, session, row, prompts, f_ids, h_map, ni
     think_text = res_obj.thinking_text
     
     tokens = {"in": in_p, "out": out_p, "think": think_tokens}
+
+    # --- Summary log for every LLM call (always visible at INFO) ---
+    pipeline_logger.info(
+        f"LLM CALL [{domain}] tokens in={in_p} out={out_p} think={think_tokens} | "
+        f"response_preview={str(res)[:120]!r}"
+    )
     
     from sr_common.utils import extract_descriptions
     sd, ld = extract_descriptions(res)
@@ -270,6 +276,14 @@ async def process_domain_stage1(browser, session, row, prompts, f_ids, h_map, ni
         if clean_res.startswith("<system_role>") or "<output_contract>" in clean_res:
             clean_res = "Prompt echo detected / incomplete output"
         reason = f"LLM failed - missing descriptions: {clean_res[:200]}" if clean_res else "LLM failed - missing descriptions: <EMPTY RESPONSE>"
+        # Log full prompt + full response on LLM failure so we can diagnose
+        pipeline_logger.error(
+            f"LLM FAILURE DETAILS [{domain}]\n"
+            f"  PROMPT USER (first 1200):\n{user_p1[:1200]}\n"
+            f"  RAW THINKING (first 600):\n{str(think_text)[:600]}\n"
+            f"  RAW TEXT    (first 1200):\n{str(res)[:1200]}\n"
+            f"  TOKENS in={in_p} out={out_p} think={think_tokens}"
+        )
         pipeline_logger.error(f"PROCESS FAILED: {domain} | Reason: {reason[:200]}")
         return {"type": "error", "reason": reason, "raw_response": res, "tokens": tokens, "llm_calls": llm_calls, "llm_rows": llm_rows, "scraper_used": scraper_used}
 
@@ -559,7 +573,22 @@ class TypeCPipeline:
                 if self.mode != "phase2":
                     if not is_success:
                         reason = res.get('reason', 'Failed')
-                        if not reason.startswith("LLM failed") and reason not in ("Low Content", "Low content", "Parked") and not reason.startswith("Missing"):
+                        # Preserve any reason that carries meaningful diagnostic info.
+                        # Only collapse truly generic/unknown reasons to "Unable To Scrap".
+                        _known_reasons = (
+                            "Low Content", "Low content", "Parked",
+                            "Unable To Scrap",  # already set by caller
+                        )
+                        _is_known = (
+                            reason.startswith("LLM failed")
+                            or reason.startswith("Missing")
+                            or reason in _known_reasons
+                        )
+                        if not _is_known:
+                            # Log the original reason before collapsing so it's visible in logs
+                            pipeline_logger.error(
+                                f"PIPELINE FAILED (original reason → Unable To Scrap): {domain} | original='{reason}'"
+                            )
                             reason = "Unable To Scrap"
                         pipeline_logger.error(f"PIPELINE FAILED: {domain} | {reason}")
                         await r_q.put({'range': f"H{idx}", 'values': [[reason[:1000]]]})
