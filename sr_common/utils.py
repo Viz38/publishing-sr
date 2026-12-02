@@ -42,9 +42,9 @@ class SystemHealthMonitor:
     def __init__(self, cpu_threshold: Optional[float] = None, mem_threshold: Optional[float] = None):
         is_linux = sys.platform.startswith("linux")
         if cpu_threshold is None:
-            cpu_threshold = 60.0 if is_linux else 90.0
+            cpu_threshold = 85.0 if is_linux else 90.0
         if mem_threshold is None:
-            mem_threshold = 60.0 if is_linux else 88.0
+            mem_threshold = 85.0 if is_linux else 88.0
         self.cpu_threshold = cpu_threshold
         self.mem_threshold = mem_threshold
         import psutil

@@ -133,14 +133,13 @@ class NIMKeyManager:
             del self._active_counts[key]
         logger.warning(f"NIM token {masked} permanently deactivated (HTTP 401/403). Remaining keys: {len(self.keys)}")
 
-    async def acquire_key(self, max_in_flight: int = 2) -> str:
+    async def acquire_key(self, max_in_flight: int = 1, exclude_keys: Optional[set] = None) -> str:
         """
-        Leases the next active, non-penalized NIM key in round-robin fashion,
-        guaranteeing that no key exceeds max_in_flight (default 2) concurrent requests.
-        Prioritizes completely idle keys (0 in-flight) before assigning to keys with 1 in-flight.
-        If all keys are either penalized or at max capacity, pauses until a key is released
-        or a cooldown expires.
+        Leases the least-busy active, non-penalized NIM key in round-robin fashion,
+        guaranteeing that no key exceeds max_in_flight (default 1) concurrent requests.
+        Optionally skips keys in exclude_keys so retries pick a different key.
         """
+        excluded = exclude_keys or set()
         async with self._cond:
             while True:
                 if not self.keys:
@@ -155,6 +154,8 @@ class NIMKeyManager:
 
                 for i in range(n):
                     k = self.keys[(self._index + i) % n]
+                    if k in excluded:
+                        continue
                     if self._penalties.get(k, 0.0) <= now:
                         active = self._active_counts.get(k, 0)
                         if active < best_active:
@@ -169,9 +170,14 @@ class NIMKeyManager:
                     self._active_counts[best_key] = self._active_counts.get(best_key, 0) + 1
                     return best_key
 
-                # All keys are at max capacity or penalized. Wait for release or cooldown expiration.
+                # If all non-excluded keys are excluded or exhausted, return empty so caller can fallback
+                eligible = [k for k in self.keys if k not in excluded]
+                if not eligible:
+                    return ""
+
+                # All eligible keys are at max capacity or penalized. Wait for release or cooldown expiration.
                 min_wait = 0.5
-                penalized_waits = [self._penalties[k] - now for k in self.keys if self._penalties.get(k, 0.0) > now]
+                penalized_waits = [self._penalties[k] - now for k in eligible if self._penalties.get(k, 0.0) > now]
                 if penalized_waits:
                     min_wait = max(0.05, min(min(penalized_waits), 0.5))
 
@@ -200,14 +206,17 @@ async def call_nvidia_nim_api(
     model: Optional[str] = None,
     endpoint: Optional[str] = None,
     system_instruction: Optional[str] = None,
-    max_tokens: int = 5000,
+    max_tokens: int = 600,
     temperature: float = 0.0,
-    max_retries: int = 4
+    max_retries: int = 2,
+    request_timeout: float = 25.0,
+    max_in_flight_per_key: int = 1
 ) -> LLMResult:
     """
     Executes an asynchronous chat completion request against NVIDIA NIM API.
-    Handles round-robin key rotation, HTTP 429 cooldowns, 401 invalidation,
-    and returns a standardized LLMResult.
+    Caps each key at max_in_flight_per_key (default 1), retries once on a different
+    key on timeout/429/5xx with 60s cooldown on the failed key, and always releases
+    keys in a finally block.
     """
     if not prompt or prompt == "noData":
         return LLMResult(text="Error", success=False)
@@ -231,16 +240,16 @@ async def call_nvidia_nim_api(
         }
     }
 
-    # Extended timeout for heavy reasoning models (e.g., meta/muse-glimmer-30b)
-    # Accommodates ~3-minute response time while remaining inside NVIDIA 300s gateway limit
-    timeout = aiohttp.ClientTimeout(total=330.0, sock_connect=30.0, sock_read=300.0)
+    timeout = aiohttp.ClientTimeout(total=request_timeout, sock_connect=10.0, sock_read=request_timeout)
+    tried_keys = set()
 
     for attempt in range(max_retries):
         payload["model"] = target_model
-        api_key = await key_manager.acquire_key(max_in_flight=2)
+        api_key = await key_manager.acquire_key(max_in_flight=max_in_flight_per_key, exclude_keys=tried_keys)
         if not api_key:
             logger.error("No valid NVIDIA NIM API key obtained from key manager.")
             break
+        tried_keys.add(api_key)
 
         headers = {
             "Authorization": f"Bearer {api_key}",
@@ -302,14 +311,14 @@ async def call_nvidia_nim_api(
                 else:
                     err_text = await resp.text()
                     logger.error(f"NIM API HTTP {resp.status} error ({target_model}): {err_text[:200]}")
-                    key_manager.mark_rate_limited(api_key, penalty_sec=5.0)
+                    key_manager.mark_rate_limited(api_key, penalty_sec=60.0)
 
         except asyncio.TimeoutError:
-            logger.warning(f"NIM API timeout on model {target_model} (attempt {attempt + 1}). Cooling down key for 10s...")
-            key_manager.mark_rate_limited(api_key, penalty_sec=10.0)
+            logger.warning(f"NIM API timeout on model {target_model} (attempt {attempt + 1}). Cooling down key for 60s...")
+            key_manager.mark_rate_limited(api_key, penalty_sec=60.0)
         except Exception as e:
             logger.error(f"NIM API request exception on attempt {attempt + 1}: {e}")
-            key_manager.mark_rate_limited(api_key, penalty_sec=5.0)
+            key_manager.mark_rate_limited(api_key, penalty_sec=60.0)
         finally:
             if key_manager and api_key:
                 await key_manager.release_key(api_key)

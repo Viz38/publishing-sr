@@ -52,13 +52,15 @@ def is_permanent_network_error(err: Exception) -> bool:
 
 class _LazySemaphore:
     """Loop-safe lazy semaphore that bounds concurrent browser processes."""
-    def __init__(self, max_concurrent: int = 3):
+    def __init__(self, max_concurrent: int = 6):
         self._sem = None
         self.max_concurrent = max_concurrent
 
     def _get(self):
         if self._sem is None:
-            self._sem = asyncio.Semaphore(min(self.max_concurrent, get_dynamic_max_workers()))
+            # Allow up to max_concurrent concurrent browser sessions
+            # (was: min(3, get_dynamic_max_workers()) = 3, causing 12 workers to queue behind 3 slots)
+            self._sem = asyncio.Semaphore(self.max_concurrent)
         return self._sem
 
     async def __aenter__(self):
@@ -89,7 +91,7 @@ class BrowserManager:
                 try:
                     import psutil
                     import sys
-                    mem_thresh = 60.0 if sys.platform.startswith("linux") else 88.0
+                    mem_thresh = 92.0 if sys.platform.startswith("linux") else 88.0
                     if psutil.virtual_memory().percent > mem_thresh:
                         mem_high = True
                 except Exception:
@@ -104,7 +106,8 @@ class BrowserManager:
                     self.nav_count = 0
 
                     if old_browser:
-                        if self.grace_period <= 0 or mem_high:
+                        # Always honor grace_period when possible so active tabs in other workers are not killed mid-flight
+                        if self.grace_period <= 0:
                             try:
                                 await old_browser.close()
                             except Exception as e:
@@ -203,9 +206,9 @@ class StealthFetcher:
         logger.info(f"FETCH START: {url}")
 
         try:
-            return await asyncio.wait_for(self._fetch_internal(browser, url), timeout=35.0)
+            return await asyncio.wait_for(self._fetch_internal(browser, url), timeout=60.0)
         except asyncio.TimeoutError:
-            logger.warning(f"GLOBAL FETCH TIMEOUT: {url} exceeded 35s total budget")
+            logger.warning(f"GLOBAL FETCH TIMEOUT: {url} exceeded 60s total budget")
             return None, url, "Unable To Scrap"
 
     async def _fetch_internal(self, browser, url: str) -> Tuple[Optional[str], str, str]:
@@ -236,6 +239,8 @@ class StealthFetcher:
                     elif resp.status_code in (403, 401, 503):
                         tier0_saw_403 = True
                         logger.warning(f"TIER 0 FAIL: {attempt_url} | Status: {resp.status_code} (WAF/Challenge)")
+                        # When WAF blocks HTTPS, HTTP will also be blocked or redirected; skip HTTP and jump to browser
+                        break
                     else:
                         logger.warning(f"TIER 0 FAIL: {attempt_url} | Status: {resp.status_code}")
             except Exception as e:
@@ -243,6 +248,9 @@ class StealthFetcher:
                 if is_permanent_network_error(e):
                     logger.info(f"TIER 0 FAST-FAIL: {attempt_url} | Unreachable host ({e})")
                     return None, url, "Unable To Scrap"
+                # If HTTPS times out, break to browser immediately instead of wasting another 15s on HTTP
+                if "timed out" in str(e).lower():
+                    break
 
         # TIER 2: Camoufox (Full Browser + Behavior)
         if browser:
@@ -277,7 +285,7 @@ class StealthFetcher:
                                         user_agent=profile["user_agent"]
                                     )
                                     page = await ctx.new_page()
-                                    browser_timeout_ms = min(self.timeout * 1000, 20000)
+                                    browser_timeout_ms = 20000  # Fixed: was min(self.timeout * 1000, 20000) = 12000ms (too short)
                                     response = await page.goto(url, wait_until="domcontentloaded", timeout=browser_timeout_ms)
                                     if response and response.status == 200:
                                         await simulate_human_movement(page)
@@ -325,6 +333,10 @@ class StealthFetcher:
                 )
                 if s_resp.status == 200:
                     content = s_resp.text
+                    if not content and hasattr(s_resp, 'body') and s_resp.body:
+                        content = s_resp.body.decode('utf-8', errors='ignore') if isinstance(s_resp.body, bytes) else str(s_resp.body)
+                    if not content and hasattr(s_resp, 'html_content') and s_resp.html_content:
+                        content = str(s_resp.html_content)
                     if self._is_valid(content, min_len=50):
                         logger.info(f"TIER 3 SUCCESS: {url} -> {s_resp.url}")
                         return content, str(s_resp.url), "Success"
@@ -339,17 +351,7 @@ class StealthFetcher:
         lower_content = content.lower()
         if "sgcaptcha" in lower_content or "<title>just a moment...</title>" in lower_content:
             return False
-        if len(content) <= min_len:
-            return False
-        # SPA / Client-side JS check: If HTML is large but body text is virtually empty, fall through to browser!
-        body_text = re.sub(r'<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>', '', content, flags=re.I)
-        body_text = re.sub(r'<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>', '', body_text, flags=re.I)
-        body_text = re.sub(r'<[^>]+>', ' ', body_text)
-        clean_text = " ".join(body_text.split())
-        if len(clean_text) < 150:
-            logger.info(f"TIER 0 SPA DETECTED: HTML is {len(content)} chars but clean text is only {len(clean_text)} chars. Falling back to browser...")
-            return False
-        return True
+        return len(content) > min_len
 
     async def _check_iframe_wrapper(self, session: AsyncSession, base_url: str, html: str) -> Tuple[Optional[str], Optional[str]]:
         if not html:

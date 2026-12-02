@@ -55,8 +55,15 @@ from sr_common.fetcher import StealthFetcher, BrowserManager
 from sr_common.supabase_client import fetch_scraped_content
 from sr_common.stealth import get_browser_profile
 from TypeC.prompt_typec import PROMPT_TYPE_C_TEMPLATE
+from TypeC.staged_scraper import TierCache, fetch_curl_then_scrapling, fetch_camoufox_tab
 
-_DYNAMIC_WORKERS = get_dynamic_max_workers()
+# Staged pipeline pool sizes (replaces the old 5-worker _DYNAMIC_WORKERS cap)
+SCRAPE_WORKERS = 15
+CAMOFOX_WORKERS = 3
+LLM_WORKERS = 8
+UPDATE_WORKERS = 2
+
+gemini_limiter = RateLimiter(2000)
 
 # Configuration
 CONFIG = {
@@ -66,8 +73,8 @@ CONFIG = {
     "EXTRACTING_SHEET_NAME": "DB",
     "TRACKING_SHEET_ID": "1OvBOAXc_Y5aDLcK-BGCALFUZyJWLYolmFkr3tmo7mj4",
     "CREDENTIALS_FILE": os.path.join(os.path.dirname(os.path.abspath(__file__)), "TypeC.json"),
-    "MAX_WORKERS": getattr(settings, "TYPEC_MAX_WORKERS", 20),
-    "MAX_CONCURRENT_BROWSERS": getattr(settings, "TYPEC_MAX_WORKERS", 20),
+    "MAX_WORKERS": SCRAPE_WORKERS,
+    "MAX_CONCURRENT_BROWSERS": CAMOFOX_WORKERS,
     "NVIDIA_API_URL": settings.NVIDIA_API_URL,
     "NVIDIA_MODEL": settings.NVIDIA_MODEL,
     "NVIDIA_KEYS_SHEET_ID": settings.NVIDIA_KEYS_SHEET_ID,
@@ -151,104 +158,192 @@ async def save_snapshot(domain: str, html: str, reason: str):
     except Exception as e:
         scrap_logger.error(f"SNAPSHOT_ERR: Could not save snapshot: {e}")
 
-# Global fetcher instance
+# Global fetcher instance (kept for direct/legacy helpers)
 fetcher = StealthFetcher()
 
 
-async def process_domain_stage1(browser, session, row, prompts, f_ids, h_map, nim_key_manager, nim_semaphore=None) -> Dict:
+class StageMetrics:
+    """Tracks per-stage counts, failures, and average processing durations."""
+
+    def __init__(self):
+        self._stats: Dict[str, Dict[str, float]] = {
+            "scrape": {"count": 0, "failures": 0, "total_sec": 0.0},
+            "camoufox": {"count": 0, "failures": 0, "total_sec": 0.0},
+            "llm": {"count": 0, "failures": 0, "total_sec": 0.0},
+            "update": {"count": 0, "failures": 0, "total_sec": 0.0},
+        }
+
+    def record(self, stage: str, elapsed_sec: float, failed: bool = False) -> None:
+        s = self._stats.setdefault(stage, {"count": 0, "failures": 0, "total_sec": 0.0})
+        s["count"] += 1
+        s["total_sec"] += elapsed_sec
+        if failed:
+            s["failures"] += 1
+
+    def format_summary(self, queues: Optional[Dict[str, asyncio.Queue]] = None) -> str:
+        parts = []
+        for stage in ("scrape", "camoufox", "llm", "update"):
+            s = self._stats[stage]
+            cnt = int(s["count"])
+            fails = int(s["failures"])
+            avg = (s["total_sec"] / cnt) if cnt else 0.0
+            q_info = f" q={queues[stage].qsize()}" if (queues and stage in queues and queues[stage] is not None) else ""
+            parts.append(f"{stage}[n={cnt} fail={fails} avg={avg:.2f}s{q_info}]")
+        return "METRICS: " + " | ".join(parts)
+
+
+class RetryTracker:
+    """Records every failed domain with its stage and reason to TypeC/Logs/failed_retries.json."""
+
+    def __init__(self, filepath: str):
+        self.filepath = filepath
+        self.items: List[Dict[str, Any]] = []
+        self._lock = asyncio.Lock()
+
+    async def add(self, idx: int, domain: str, stage: str, reason: str) -> None:
+        async with self._lock:
+            self.items.append({
+                "row": idx,
+                "domain": domain,
+                "stage": stage,
+                "reason": str(reason)[:500],
+                "ts": datetime.now().isoformat(),
+            })
+
+    async def save(self) -> None:
+        async with self._lock:
+            data = list(self.items)
+        if not data:
+            return
+
+        def _write():
+            os.makedirs(os.path.dirname(self.filepath), exist_ok=True)
+            tmp = f"{self.filepath}.tmp.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+            os.replace(tmp, self.filepath)
+
+        try:
+            await asyncio.to_thread(_write)
+        except Exception as e:
+            pipeline_logger.warning(f"RETRY_TRACKER: Failed to save {self.filepath}: {e}")
+
+
+async def scrape_domain_stage1(browser, row, h_map) -> Dict:
+    """Stage 1a: Fast Scraper Worker.
+    Scrapes the domain, cleans HTML, checks parked status.
+    Returns body text and scraper status immediately without blocking on LLM."""
     domain = row[h_map["domain"]]
-    pipeline_logger.info(f"PROCESS START: {domain}")
+    pipeline_logger.debug(f"SCRAPE START: {domain}")
     
     raw_data = row[17] if len(row) > 17 else ""
-    
     scraper_used = "Manual"
-    if raw_data.strip():
-        pipeline_logger.info(f"PROCESS: Found raw data for {domain}, skipping scrape.")
-        final_url = f"https://{domain}"
-        body = raw_data.strip()
-    else:
-        # Check Scraper Type from row (Col S = index 18)
-        scraper_idx = h_map.get("scraper_idx", 18)
-        raw_scraper_type = row[scraper_idx].strip() if len(row) > scraper_idx else ""
-        use_tc = is_tc_scraper_mode(raw_scraper_type)
-        
-        body = None
-        if use_tc:
-            # TC Mode: Check Supabase (Tech Crawler)
-            supabase_content = await fetch_scraped_content(domain)
-            if supabase_content:
-                body = supabase_content
-                scraper_used = "Tech Crawler"
-                pipeline_logger.info(f"DATASOURCE: {domain} → Tech Crawler (Supabase, {len(body)} chars)")
-            else:
-                pipeline_logger.info(f"DATASOURCE: {domain} → BU (built-in scraper fallback from TC miss)")
-        
-        # BU Mode (or TC miss fallback): run built-in StealthFetcher
-        if not body:
-            scraper_used = "BU"
-            if not use_tc:
-                pipeline_logger.info(f"DATASOURCE: {domain} → BU (built-in scraper)")
-            html, final_url, reason = await fetcher.fetch(browser, f"https://{domain}")
-
-            if html is None:
-                pipeline_logger.error(f"PROCESS FAILED: {domain} | Reason: {reason}")
-                return {"type": "error", "reason": reason, "scraper_used": scraper_used}
-            if len(html) < 300:
-                pipeline_logger.error(f"PROCESS FAILED: {domain} | Reason: Low Content ({len(html)} chars)")
-                return {"type": "error", "reason": "Low Content", "scraper_used": scraper_used}
-                
-            body = await clean_html(html)
-            pipeline_logger.info(f"PROCESS: Scraped {domain} | Length: {len(body)}")
-            
-            # Check for parked
-            parked, kw = is_parked_domain(html, body)
-            if parked:
-                pipeline_logger.warning(f"PROCESS FAILED: {domain} | Reason: Parked ({kw})")
-                return {"type": "error", "reason": "Parked", "scraper_used": scraper_used}
     
-    if len(body) < 100: 
-        pipeline_logger.warning(f"PROCESS FAILED: {domain} | Reason: Low content")
-        return {"type": "error", "reason": "Low content", "scraper_used": scraper_used}
+    if raw_data.strip():
+        pipeline_logger.debug(f"PROCESS: Found raw data for {domain}, skipping scrape.")
+        return {"status": "ok", "domain": domain, "body": raw_data.strip(), "scraper_used": scraper_used}
+    
+    # Check Scraper Type from row (Col S = index 18)
+    scraper_idx = h_map.get("scraper_idx", 18)
+    raw_scraper_type = row[scraper_idx].strip() if len(row) > scraper_idx else ""
+    use_tc = is_tc_scraper_mode(raw_scraper_type)
+    
+    body = None
+    if use_tc:
+        supabase_content = await fetch_scraped_content(domain)
+        if supabase_content:
+            body = supabase_content
+            scraper_used = "Tech Crawler"
+            pipeline_logger.debug(f"DATASOURCE: {domain} → Tech Crawler (Supabase, {len(body)} chars)")
+        else:
+            pipeline_logger.debug(f"DATASOURCE: {domain} → BU (built-in scraper fallback from TC miss)")
+    
+    if not body:
+        scraper_used = "BU"
+        if not use_tc:
+            pipeline_logger.debug(f"DATASOURCE: {domain} → BU (built-in scraper)")
+        html, final_url, reason = await fetcher.fetch(browser, f"https://{domain}")
+
+        if html is None:
+            pipeline_logger.error(f"PROCESS FAILED: {domain} | Reason: {reason}")
+            return {"status": "error", "domain": domain, "reason": reason, "scraper_used": scraper_used}
+        if len(html) < 300:
+            pipeline_logger.error(f"PROCESS FAILED: {domain} | Reason: Low Content ({len(html)} chars)")
+            return {"status": "error", "domain": domain, "reason": "Low Content", "scraper_used": scraper_used}
+            
+        body = await clean_html(html)
+        pipeline_logger.debug(f"PROCESS: Scraped {domain} | Length: {len(body)}")
         
+        # Check for parked
+        parked, kw = is_parked_domain(html, body)
+        if parked:
+            pipeline_logger.warning(f"PROCESS FAILED: {domain} | Reason: Parked ({kw})")
+            return {"status": "error", "domain": domain, "reason": "Parked", "scraper_used": scraper_used}
+            
+    if len(body) < 100:
+        pipeline_logger.warning(f"PROCESS FAILED: {domain} | Reason: Low content")
+        return {"status": "error", "domain": domain, "reason": "Low content", "scraper_used": scraper_used}
+        
+    return {"status": "ok", "domain": domain, "body": body, "scraper_used": scraper_used}
+
+
+async def call_llm_stage1(session, domain: str, body: str, row: list, f_ids: dict, h_map: dict, scraper_used: str, nim_key_manager, nim_semaphore=None) -> Dict:
+    """Stage 1c: Dedicated Parallel LLM Worker.
+    Calls NVIDIA NIM (25s timeout, 1 in-flight per key, retry once on a different key,
+    low max_tokens=600, compact output). Falls back to Gemini if 2 NVIDIA keys fail."""
     llm_calls = 0
     llm_rows = 1
-    
-    user_p1 = f"<domain>{domain}</domain>\n\n<website_extract>\n{body[:4000]}\n</website_extract>"
+
+    # Strip HTML if raw HTML slipped through; keep clean text concise for low latency
+    clean_text = await clean_html(body) if ("<html" in body.lower() or "<div" in body.lower()) else body
+    user_p1 = (
+        f"<domain>{domain}</domain>\n\n<website_extract>\n{clean_text}\n</website_extract>\n"
+        f"Respond concisely (SD and LD only, or compact JSON {{\"SD\": \"...\", \"LD\": \"...\"}})."
+    )
+
+    res_obj = None
     try:
-        if nim_semaphore:
-            async with nim_semaphore:
-                res_obj = await asyncio.wait_for(
-                    call_nvidia_nim_api(
-                        session,
-                        user_p1,
-                        nim_key_manager,
-                        model=CONFIG.get("NVIDIA_MODEL"),
-                        endpoint=CONFIG.get("NVIDIA_API_URL"),
-                        system_instruction=PROMPT_TYPE_C_TEMPLATE,
-                        temperature=0.0,
-                        max_tokens=5000,
-                        max_retries=1
-                    ),
-                    timeout=310.0
-                )
-        else:
+        res_obj = await call_nvidia_nim_api(
+            session,
+            user_p1,
+            nim_key_manager,
+            model=CONFIG.get("NVIDIA_MODEL"),
+            endpoint=CONFIG.get("NVIDIA_API_URL"),
+            system_instruction=PROMPT_TYPE_C_TEMPLATE,
+            temperature=0.0,
+            max_tokens=600,
+            max_retries=2,
+            request_timeout=25.0,
+            max_in_flight_per_key=1,
+        )
+    except Exception as e:
+        pipeline_logger.warning(f"[LLM] NVIDIA NIM exception for {domain}: {e}")
+
+    # Gemini fallback if two NVIDIA keys fail (or NIM returned failure/empty)
+    if res_obj is None or not res_obj.success or not res_obj.text or res_obj.text.startswith("Error"):
+        pipeline_logger.warning(f"[LLM] NVIDIA NIM failed for {domain}; falling back to Gemini...")
+        try:
             res_obj = await asyncio.wait_for(
-                call_nvidia_nim_api(
+                call_gemini_api(
                     session,
                     user_p1,
-                    nim_key_manager,
-                    model=CONFIG.get("NVIDIA_MODEL"),
-                    endpoint=CONFIG.get("NVIDIA_API_URL"),
+                    gemini_limiter,
+                    api_key=CONFIG.get("GEMINI_API_KEY"),
                     system_instruction=PROMPT_TYPE_C_TEMPLATE,
-                    temperature=0.0,
-                    max_tokens=5000,
-                    max_retries=1
                 ),
-                timeout=310.0
+                timeout=25.0,
             )
-    except asyncio.TimeoutError:
-        pipeline_logger.error(f"NIM INFERENCE TIMEOUT: {domain} exceeded 310s API budget")
-        return {"type": "error", "reason": "LLM failed - timeout", "scraper_used": scraper_used}
+        except asyncio.TimeoutError:
+            pipeline_logger.error(f"[LLM] Gemini fallback timeout (25s) for {domain}")
+            return {"type": "error", "reason": "LLM failed - timeout (NIM + Gemini)", "scraper_used": scraper_used}
+        except Exception as ge:
+            pipeline_logger.error(f"[LLM] Gemini fallback error for {domain}: {ge}")
+            return {"type": "error", "reason": f"LLM failed - {str(ge)[:150]}", "scraper_used": scraper_used}
+
+    # Release prompt/body text memory immediately while keeping a short preview for error logging
+    prompt_preview = user_p1[:1200]
+    del clean_text
+    del user_p1
     
     llm_calls += 1
     res, in_p, out_p = res_obj.text, res_obj.prompt_tokens, res_obj.candidate_tokens
@@ -257,8 +352,7 @@ async def process_domain_stage1(browser, session, row, prompts, f_ids, h_map, ni
     
     tokens = {"in": in_p, "out": out_p, "think": think_tokens}
 
-    # --- Summary log for every LLM call (always visible at INFO) ---
-    pipeline_logger.info(
+    pipeline_logger.debug(
         f"LLM CALL [{domain}] tokens in={in_p} out={out_p} think={think_tokens} | "
         f"response_preview={str(res)[:120]!r}"
     )
@@ -276,10 +370,9 @@ async def process_domain_stage1(browser, session, row, prompts, f_ids, h_map, ni
         if clean_res.startswith("<system_role>") or "<output_contract>" in clean_res:
             clean_res = "Prompt echo detected / incomplete output"
         reason = f"LLM failed - missing descriptions: {clean_res[:200]}" if clean_res else "LLM failed - missing descriptions: <EMPTY RESPONSE>"
-        # Log full prompt + full response on LLM failure so we can diagnose
         pipeline_logger.error(
             f"LLM FAILURE DETAILS [{domain}]\n"
-            f"  PROMPT USER (first 1200):\n{user_p1[:1200]}\n"
+            f"  PROMPT USER (first 1200):\n{prompt_preview}\n"
             f"  RAW THINKING (first 600):\n{str(think_text)[:600]}\n"
             f"  RAW TEXT    (first 1200):\n{str(res)[:1200]}\n"
             f"  TOKENS in={in_p} out={out_p} think={think_tokens}"
@@ -287,7 +380,7 @@ async def process_domain_stage1(browser, session, row, prompts, f_ids, h_map, ni
         pipeline_logger.error(f"PROCESS FAILED: {domain} | Reason: {reason[:200]}")
         return {"type": "error", "reason": reason, "raw_response": res, "tokens": tokens, "llm_calls": llm_calls, "llm_rows": llm_rows, "scraper_used": scraper_used}
 
-    pipeline_logger.info(f"PROCESS SUCCESS: {domain}")
+    pipeline_logger.debug(f"PROCESS SUCCESS: {domain}")
     f_id = f_ids.get(row[h_map["funnel_name"]].split(" : ")[1] if " : " in row[h_map["funnel_name"]] else row[h_map["funnel_name"]], "")
     return {
         "type": "success", "dp_id": row[h_map["dp_id"]], "funnel_id": row[h_map["funnel_id"]], "feed_id": f_id,
@@ -297,6 +390,17 @@ async def process_domain_stage1(browser, session, row, prompts, f_ids, h_map, ni
         "body_len": len(body), "scraper_used": scraper_used,
         "raw_data": body if scraper_used == "Tech Crawler" else ""
     }
+
+
+async def process_domain_stage1(browser, session, row, prompts, f_ids, h_map, nim_key_manager, nim_semaphore=None) -> Dict:
+    """Unified helper for direct/fallback execution."""
+    scrape_res = await scrape_domain_stage1(browser, row, h_map)
+    if scrape_res.get("status") == "error":
+        return {"type": "error", "reason": scrape_res.get("reason", "Unable To Scrap"), "scraper_used": scrape_res.get("scraper_used", "BU")}
+    domain = scrape_res["domain"]
+    body = scrape_res["body"]
+    scraper_used = scrape_res["scraper_used"]
+    return await call_llm_stage1(session, domain, body, row, f_ids, h_map, scraper_used, nim_key_manager, nim_semaphore)
 
 class TypeCPipeline:
     def __init__(self, start_row: int, mode: str):
@@ -393,46 +497,129 @@ class TypeCPipeline:
         pipeline_logger.info(f"NIM: Initialized NIMKeyManager with {nim_key_manager.total_keys} keys from sheet")
 
         async with aiohttp.ClientSession(connector=get_optimized_tcp_connector()) as session:
-            work_queue, result_queue, tracxn_queue = asyncio.Queue(), asyncio.Queue(), asyncio.Queue()
-            for idx, row in data_rows:
-                await work_queue.put((idx, row))
+            scrape_q = asyncio.Queue()
+            camofox_q = asyncio.Queue()
+            llm_q = asyncio.Queue()
+            update_q = asyncio.Queue()
+            tracxn_q = asyncio.Queue()
 
-            stop_monitor_task = asyncio.create_task(self._stop_monitor(work_queue))
-            writer_task = asyncio.create_task(self.sheet_writer(result_queue, ws, len(data_rows), gc, "TypeC", tracxn_queue))
-            heartbeat_task = asyncio.create_task(self.heartbeat_reporter(tracxn_queue))
+            for idx, row in data_rows:
+                await scrape_q.put((idx, row))
+
+            tier_cache = TierCache(os.path.join(LOGS_DIR, "tier_cache.json"))
+            metrics = StageMetrics()
+            retry_tracker = RetryTracker(os.path.join(LOGS_DIR, "failed_retries.json"))
+            update_lock = asyncio.Lock()
+            shared_update_state = {
+                "processed_indices": set(),
+                "success": 0,
+                "fail": 0,
+                "batch_in": 0,
+                "batch_out": 0,
+                "batch_think": 0,
+                "batch_rows": 0,
+                "batch_calls": 0,
+                "tracking_ws": None,
+            }
+
+            stop_monitor_task = asyncio.create_task(self._stop_monitor(scrape_q))
+            update_workers = [
+                asyncio.create_task(
+                    self.sheet_writer(
+                        update_q, ws, len(data_rows), gc, "TypeC", tracxn_q,
+                        shared_state=shared_update_state, state_lock=update_lock, metrics=metrics
+                    )
+                )
+                for _ in range(UPDATE_WORKERS)
+            ]
+            heartbeat_task = asyncio.create_task(
+                self.heartbeat_reporter(
+                    tracxn_q,
+                    metrics=metrics,
+                    queues={"scrape": scrape_q, "camoufox": camofox_q, "llm": llm_q, "update": update_q},
+                )
+            )
             tracxn_workers = [
-                asyncio.create_task(self.tracxn_worker(tracxn_queue, result_queue, session))
+                asyncio.create_task(self.tracxn_worker(tracxn_q, update_q, session))
                 for _ in range(5)
             ]
 
-            dynamic_nim_limit = max(1, nim_key_manager.total_keys * 2) if nim_key_manager.total_keys else 4
-            env_override = os.getenv("NIM_MAX_CONCURRENCY")
-            concurrency_limit = int(env_override) if (env_override and env_override.isdigit()) else dynamic_nim_limit
-            nim_semaphore = asyncio.Semaphore(concurrency_limit)
-            worker_count = max(CONFIG["MAX_WORKERS"], concurrency_limit)
-
             if self.mode == "phase2":
-                tasks = [asyncio.create_task(self.domain_worker(work_queue, result_queue, tracxn_queue, None, session, prompts, f_ids, h_map, nim_key_manager, nim_semaphore)) for _ in range(worker_count)]
+                tasks = [
+                    asyncio.create_task(
+                        self.domain_worker(
+                            scrape_q, update_q, tracxn_q, None, session, prompts, f_ids, h_map, nim_key_manager
+                        )
+                    )
+                    for _ in range(SCRAPE_WORKERS)
+                ]
                 await asyncio.gather(*tasks, return_exceptions=True)
             else:
                 browser_mgr = BrowserManager(max_navigations=150)
                 try:
-                    pipeline_logger.info(f"Starting continuous streaming pipeline for {len(data_rows)} domains with {worker_count} workers (NIM concurrency: {concurrency_limit} [{nim_key_manager.total_keys} keys x 2])")
-                    tasks = [asyncio.create_task(self.domain_worker(work_queue, result_queue, tracxn_queue, browser_mgr, session, prompts, f_ids, h_map, nim_key_manager, nim_semaphore)) for _ in range(worker_count)]
-                    await asyncio.gather(*tasks, return_exceptions=True)
+                    pipeline_logger.info(
+                        f"Starting STAGED pipeline for {len(data_rows)} domains: "
+                        f"scrape={SCRAPE_WORKERS} -> camofox={CAMOFOX_WORKERS} -> llm={LLM_WORKERS} -> update={UPDATE_WORKERS}"
+                    )
+
+                    # Stage 1a: 15 Scrape Workers (curl -> Scrapling -> camofox_q)
+                    scraper_tasks = [
+                        asyncio.create_task(
+                            self.scraper_worker(
+                                scrape_q, camofox_q, llm_q, update_q, h_map, tier_cache, metrics, retry_tracker
+                            )
+                        )
+                        for _ in range(SCRAPE_WORKERS)
+                    ]
+
+                    # Stage 1b: 3 Camoufox Workers (1 dedicated tab each, no semaphore)
+                    camofox_tasks = [
+                        asyncio.create_task(
+                            self.camofox_worker(
+                                camofox_q, llm_q, update_q, browser_mgr, h_map, tier_cache, metrics, retry_tracker
+                            )
+                        )
+                        for _ in range(CAMOFOX_WORKERS)
+                    ]
+
+                    # Stage 1c: 8 LLM Workers (25s NIM + Gemini fallback)
+                    llm_tasks = [
+                        asyncio.create_task(
+                            self.llm_worker(
+                                llm_q, update_q, tracxn_q, session, f_ids, h_map, nim_key_manager, metrics, retry_tracker
+                            )
+                        )
+                        for _ in range(LLM_WORKERS)
+                    ]
+
+                    # Drain sequentially: scrape -> camofox -> llm
+                    await asyncio.gather(*scraper_tasks, return_exceptions=True)
+                    for _ in range(CAMOFOX_WORKERS):
+                        await camofox_q.put(None)
+                    await asyncio.gather(*camofox_tasks, return_exceptions=True)
+
+                    for _ in range(LLM_WORKERS):
+                        await llm_q.put(None)
+                    await asyncio.gather(*llm_tasks, return_exceptions=True)
                 finally:
                     await browser_mgr.close()
+                    await tier_cache.save()
+                    await retry_tracker.save()
 
             if self.mode != "phase1":
-                pipeline_logger.info(f"Draining Tracxn queue ({tracxn_queue.qsize()} pending)...")
-                await tracxn_queue.join()
+                pipeline_logger.info(f"Draining Tracxn queue ({tracxn_q.qsize()} pending)...")
+                await tracxn_q.join()
             for t in tracxn_workers:
                 t.cancel()
 
-            await result_queue.join()
-            writer_task.cancel()
+            await update_q.join()
+            for w in update_workers:
+                w.cancel()
+            await asyncio.gather(*update_workers, return_exceptions=True)
             heartbeat_task.cancel()
             stop_monitor_task.cancel()
+
+            pipeline_logger.info(metrics.format_summary())
 
             # End-of-run Gap Reconciliation & Recovery Pass
             if not self.stop_requested and not os.path.exists(STOP_FILE):
@@ -471,8 +658,9 @@ class TypeCPipeline:
                 except Exception:
                     pass
 
-    async def heartbeat_reporter(self, t_q):
-        """Background task updating rate limit sleep countdown and backlog in .progress.json every second."""
+    async def heartbeat_reporter(self, t_q, metrics=None, queues=None):
+        """Background task updating rate limit sleep countdown, backlog, and stage metrics."""
+        tick = 0
         while True:
             try:
                 pause_info = tracxn_limiter.get_pause_status()
@@ -494,9 +682,238 @@ class TypeCPipeline:
                 with open(tmp_file, "w") as f:
                     json.dump(current_data, f)
                 os.replace(tmp_file, PROGRESS_FILE)
+
+                tick += 1
+                if metrics and tick % 30 == 0:
+                    pipeline_logger.info(metrics.format_summary(queues))
             except Exception:
                 pass
             await asyncio.sleep(1.0)
+
+    async def scraper_worker(self, scrape_q, camofox_q, llm_q, update_q, h_map, tier_cache, metrics, retry_tracker):
+        """Stage 1a (15 workers): curl (10s) -> Scrapling (10s) -> camofox_q.
+        Never blocks waiting for a Camoufox tab or LLM."""
+        while True:
+            if self.stop_requested or os.path.exists(STOP_FILE):
+                break
+            try:
+                idx, row = await asyncio.wait_for(scrape_q.get(), timeout=1.0)
+            except asyncio.TimeoutError:
+                if scrape_q.empty():
+                    break
+                continue
+
+            domain = row[h_map["domain"]] if row and "domain" in h_map and len(row) > h_map["domain"] else "Unknown"
+            t0 = time.time()
+            try:
+                date_str = datetime.now().strftime("%d-%b-%Y")
+                await update_q.put({'range': f"A{idx}", 'values': [[date_str]]})
+
+                # Fast paths: Manual Col R or Supabase Tech Crawler (Col S)
+                raw_data = row[17] if len(row) > 17 else ""
+                if raw_data.strip():
+                    metrics.record("scrape", time.time() - t0, failed=False)
+                    await llm_q.put((idx, row, {"status": "ok", "body": raw_data.strip(), "scraper_used": "Manual"}))
+                    continue
+
+                scraper_idx = h_map.get("scraper_idx", 18)
+                raw_scraper_type = row[scraper_idx].strip() if len(row) > scraper_idx else ""
+                use_tc = is_tc_scraper_mode(raw_scraper_type)
+                if use_tc:
+                    supabase_content = await fetch_scraped_content(domain)
+                    if supabase_content and len(supabase_content) >= 100:
+                        metrics.record("scrape", time.time() - t0, failed=False)
+                        await llm_q.put((idx, row, {"status": "ok", "body": supabase_content, "scraper_used": "Tech Crawler"}))
+                        continue
+
+                # Staged curl -> Scrapling (non-blocking w.r.t. Camoufox)
+                scrape_res = await fetch_curl_then_scrapling(domain, tier_cache)
+                elapsed = time.time() - t0
+
+                if scrape_res["status"] == "ok":
+                    metrics.record("scrape", elapsed, failed=False)
+                    await llm_q.put((idx, row, {"status": "ok", "body": scrape_res["body"], "scraper_used": "BU"}))
+                elif scrape_res["status"] == "needs_camoufox":
+                    metrics.record("scrape", elapsed, failed=False)
+                    await camofox_q.put((idx, row, "BU"))
+                else:
+                    reason = scrape_res.get("reason", "Unable To Scrap")
+                    metrics.record("scrape", elapsed, failed=True)
+                    pipeline_logger.error(f"[SCRAPE] FAILED: {domain} | {reason}")
+                    await retry_tracker.add(idx, domain, "scrape", reason)
+                    await llm_q.put((idx, row, {"status": "error", "reason": reason, "scraper_used": "BU"}))
+            except Exception as e:
+                metrics.record("scrape", time.time() - t0, failed=True)
+                pipeline_logger.error(f"[SCRAPE] WORKER ERROR for {domain}: {e}")
+                await retry_tracker.add(idx, domain, "scrape", str(e))
+                await llm_q.put((idx, row, {"status": "error", "reason": f"Scrape Error: {str(e)[:80]}", "scraper_used": "BU"}))
+            finally:
+                scrape_q.task_done()
+
+    async def camofox_worker(self, camofox_q, llm_q, update_q, browser_mgr, h_map, tier_cache, metrics, retry_tracker):
+        """Stage 1b (3 dedicated workers, 1 tab each, no semaphore):
+        Hard 15s timeout starting when navigation begins; blocks images/CSS/fonts/video."""
+        while True:
+            try:
+                item = await asyncio.wait_for(camofox_q.get(), timeout=1.0)
+            except asyncio.TimeoutError:
+                if self.stop_requested or os.path.exists(STOP_FILE):
+                    break
+                continue
+
+            if item is None:
+                camofox_q.task_done()
+                break
+
+            idx, row, scraper_used = item
+            domain = row[h_map["domain"]] if row and "domain" in h_map and len(row) > h_map["domain"] else "Unknown"
+            t0 = time.time()
+            try:
+                res = await fetch_camoufox_tab(browser_mgr, domain, tier_cache, timeout_sec=15.0)
+                elapsed = time.time() - t0
+                if res["status"] == "ok":
+                    metrics.record("camoufox", elapsed, failed=False)
+                    await llm_q.put((idx, row, {"status": "ok", "body": res["body"], "scraper_used": scraper_used}))
+                else:
+                    reason = res.get("reason", "Unable To Scrap")
+                    metrics.record("camoufox", elapsed, failed=True)
+                    pipeline_logger.error(f"[CAMOFOX] FAILED: {domain} | {reason}")
+                    await retry_tracker.add(idx, domain, "camoufox", reason)
+                    await llm_q.put((idx, row, {"status": "error", "reason": reason, "scraper_used": scraper_used}))
+            except Exception as e:
+                metrics.record("camoufox", time.time() - t0, failed=True)
+                pipeline_logger.error(f"[CAMOFOX] WORKER ERROR for {domain}: {e}")
+                await retry_tracker.add(idx, domain, "camoufox", str(e))
+                await llm_q.put((idx, row, {"status": "error", "reason": f"Camoufox Error: {str(e)[:80]}", "scraper_used": scraper_used}))
+            finally:
+                camofox_q.task_done()
+
+    async def llm_worker(self, llm_q, r_q, t_q, session, f_ids, h_map, nim_key_manager, metrics, retry_tracker):
+        """Stage 1c (8 workers):
+        Calls NVIDIA NIM (25s timeout, 1 in-flight per key, retry once on different key)
+        with Gemini fallback, deletes body text immediately, and pushes to update_q/tracxn_q."""
+        while True:
+            try:
+                item = await asyncio.wait_for(llm_q.get(), timeout=1.0)
+            except asyncio.TimeoutError:
+                if self.stop_requested or os.path.exists(STOP_FILE):
+                    break
+                continue
+
+            if item is None:
+                llm_q.task_done()
+                break
+
+            idx, row, scrape_res = item
+            domain = row[h_map["domain"]] if row and "domain" in h_map and len(row) > h_map["domain"] else "Unknown"
+            t0 = time.time()
+            try:
+                if scrape_res.get("status") == "error":
+                    res = {
+                        "type": "error",
+                        "reason": scrape_res.get("reason", "Unable To Scrap"),
+                        "scraper_used": scrape_res.get("scraper_used", "BU")
+                    }
+                else:
+                    body = scrape_res.get("body", "")
+                    scraper_used = scrape_res.get("scraper_used", "BU")
+                    res = await call_llm_stage1(
+                        session=session,
+                        domain=domain,
+                        body=body,
+                        row=row,
+                        f_ids=f_ids,
+                        h_map=h_map,
+                        scraper_used=scraper_used,
+                        nim_key_manager=nim_key_manager,
+                    )
+                    del body
+                    del scrape_res
+                    failed = res.get("type") != "success"
+                    metrics.record("llm", time.time() - t0, failed=failed)
+                    if failed:
+                        await retry_tracker.add(idx, domain, "llm", res.get("reason", "LLM failed"))
+
+                await self._handle_processed_result(idx, row, res, r_q, t_q, f_ids, h_map)
+            except Exception as e:
+                metrics.record("llm", time.time() - t0, failed=True)
+                pipeline_logger.error(f"[LLM] WORKER ERROR for {domain}: {e}")
+                await retry_tracker.add(idx, domain, "llm", str(e))
+                stat_col = h_map.get("r1", "H")
+                await r_q.put({'range': f"{stat_col}{idx}", 'values': [[f"Fatal Error: {str(e)[:50]}"]]})
+                await r_q.put({'type': 'progress', 'is_success': False})
+            finally:
+                llm_q.task_done()
+                trim_memory()
+
+    async def _handle_processed_result(self, idx, row, res, r_q, t_q, f_ids, h_map):
+        domain = row[h_map["domain"]]
+        if "tokens" in res:
+            is_success = res.get("type") == "success"
+            await r_q.put({
+                'type': 'tokens',
+                'in': res["tokens"]["in"],
+                'out': res["tokens"]["out"],
+                'think': res["tokens"].get("think", 0),
+                'rows': res.get("llm_rows", 0) if is_success else 0,
+                'calls': res.get("llm_calls", 0) if is_success else 0
+            })
+
+        if res["type"] == "success":
+            if self.mode != "phase2":
+                await r_q.put({'range': f"H{idx}:J{idx}", 'values': [[f"Yes: {res.get('body_len', 0)}", res["sd"], res["ld"]]]})
+                await r_q.put({'range': f"O{idx}:Q{idx}", 'values': [[res["tokens"]["in"], res["tokens"]["out"], res["tokens"].get("think", 0)]]})
+                if self.mode in ("phase1", "full"):
+                    funnel_name = res.get("funnel_name") or ""
+                    feed = funnel_name.split(" : ")[1] if " : " in funnel_name else funnel_name
+                    feed_id = f_ids.get(feed, "")
+                    res["feed_id"] = feed_id
+                    await r_q.put({'range': f"K{idx}", 'values': [[feed_id]]})
+
+                scraper_used = res.get("scraper_used", "BU")
+                await r_q.put({'range': f"S{idx}", 'values': [[scraper_used]]})
+                if scraper_used == "Tech Crawler" and res.get("raw_data"):
+                    await r_q.put({'range': f"R{idx}", 'values': [[res.get("raw_data")[:40000]]]})
+
+        is_success = res["type"] == "success"
+        is_full_success = is_success and res.get("feedcheck") == "Yes" and res.get("bm_id")
+
+        if self.mode != "phase2":
+            if not is_success:
+                reason = res.get('reason', 'Failed')
+                _known_reasons = (
+                    "Low Content", "Low content", "Parked",
+                    "Unable To Scrap",
+                )
+                _is_known = (
+                    reason.startswith("LLM failed")
+                    or reason.startswith("Missing")
+                    or reason in _known_reasons
+                )
+                if not _is_known:
+                    pipeline_logger.error(
+                        f"PIPELINE FAILED (original reason → Unable To Scrap): {domain} | original='{reason}'"
+                    )
+                    reason = "Unable To Scrap"
+                pipeline_logger.error(f"PIPELINE FAILED: {domain} | {reason}")
+                await r_q.put({'range': f"H{idx}", 'values': [[reason[:1000]]]})
+
+                scraper_used = res.get("scraper_used", "BU")
+                await r_q.put({'range': f"S{idx}", 'values': [[scraper_used]]})
+
+        if self.mode != "phase1":
+            res.pop("raw_data", None)
+            await t_q.put({
+                'idx': idx,
+                'row': row,
+                'res': res,
+                'is_success': is_success,
+                'is_full_success': is_full_success,
+                'h_map': h_map,
+                'f_ids': f_ids
+            })
+        else:
+            await r_q.put({'type': 'progress', 'is_success': is_success})
 
     async def domain_worker(self, w_q, r_q, t_q, browser, session, prompts, f_ids, h_map, nim_key_manager, nim_semaphore=None):
         monitor = SystemHealthMonitor()
@@ -644,7 +1061,7 @@ class TypeCPipeline:
                 f_ids = item['f_ids']
                 domain = row[h_map["domain"]]
 
-                pipeline_logger.info(f"PIPELINE: Updating Tracxn for {domain}")
+                pipeline_logger.debug(f"PIPELINE: Updating Tracxn for {domain}")
                 dp_id = row[h_map["dp_id"]]
                 funnel_id = row[h_map["funnel_id"]]
                 
@@ -754,7 +1171,10 @@ class TypeCPipeline:
                 else:
                     fail_reason = ""
                     
-                pipeline_logger.info(f"TEST LOG [{domain}]: is_success={is_success} | is_full_success={is_full_success_check} | fail_reason='{fail_reason}' | has_incorrect_pred_tag={has_incorrect_pred_tag} | funnel_status={ms}")
+                if not is_success:
+                    pipeline_logger.info(f"TEST LOG [{domain}]: is_success={is_success} | is_full_success={is_full_success_check} | fail_reason='{fail_reason}' | has_incorrect_pred_tag={has_incorrect_pred_tag} | funnel_status={ms}")
+                else:
+                    pipeline_logger.debug(f"TEST LOG [{domain}]: is_success={is_success} | is_full_success={is_full_success_check} | funnel_status={ms}")
                 
                 if is_success:
                     not_updated_text = "NotUpdated"
@@ -805,55 +1225,70 @@ class TypeCPipeline:
                 t_q.task_done()
                 trim_memory()
 
-    async def sheet_writer(self, r_q, ws, total, gc, pipeline_name, t_q=None):
-        processed_indices, success, fail = set(), 0, 0
-        batch_in, batch_out, batch_think, batch_rows, batch_calls = 0, 0, 0, 0, 0
+    async def sheet_writer(self, r_q, ws, total, gc, pipeline_name, t_q=None, shared_state=None, state_lock=None, metrics=None):
+        """Update Worker (2 workers):
+        Collects up to 10 items or waits 3s, then sends one batched Sheets write (15s timeout)."""
+        if shared_state is None:
+            shared_state = {
+                "processed_indices": set(),
+                "success": 0,
+                "fail": 0,
+                "batch_in": 0,
+                "batch_out": 0,
+                "batch_think": 0,
+                "batch_rows": 0,
+                "batch_calls": 0,
+                "tracking_ws": None,
+            }
+        if state_lock is None:
+            state_lock = asyncio.Lock()
+
         updates = []
         last_flush = time.time()
-        _tracking_ws = None
 
         async def _get_tracking_ws():
-            nonlocal _tracking_ws
-            if _tracking_ws is None:
+            if shared_state["tracking_ws"] is None:
                 t_sheet = await gc.open_by_key(CONFIG["TRACKING_SHEET_ID"])
-                _tracking_ws = await t_sheet.worksheet(pipeline_name)
-            return _tracking_ws
-        
-        # Open CSV backup early so it's always available
+                shared_state["tracking_ws"] = await t_sheet.worksheet(pipeline_name)
+            return shared_state["tracking_ws"]
+
         import csv
         csv_path = os.path.join(LOGS_DIR, 'results_backup.csv')
-        file_exists = os.path.exists(csv_path)
-        if not file_exists:
-            with open(csv_path, 'a', newline='', encoding='utf-8') as f:
-                writer = csv.writer(f)
-                writer.writerow(["Range", "Value1", "Value2", "Value3", "Value4", "Value5", "Value6", "Value7", "Value8"])
+
+        def _ensure_csv_header():
+            if not os.path.exists(csv_path):
+                with open(csv_path, 'a', newline='', encoding='utf-8') as f:
+                    csv.writer(f).writerow(["Range", "Value1", "Value2", "Value3", "Value4", "Value5", "Value6", "Value7", "Value8"])
+
+        await asyncio.to_thread(_ensure_csv_header)
 
         async def _flush_to_sheets():
-            nonlocal batch_in, batch_out, batch_think, batch_rows, batch_calls, updates, last_flush
+            nonlocal updates, last_flush
             if not updates:
                 return
-            
+
+            t_flush = time.time()
+            flush_failed = False
             system_logger.info(f"SHEET WRITER FLUSHING. Updates: {len(updates)}, Time since flush: {time.time() - last_flush:.1f}s")
             try:
                 def get_row_num(u):
                     m = re.search(r'\d+', u.get('range', ''))
                     return int(m.group(0)) if m else 0
-                
+
                 def clean_range(r):
                     return r.split("!")[-1]
-                
+
                 def sanitize_val(v):
                     if isinstance(v, str) and len(v) > 45000:
                         return v[:45000]
                     return v
 
-                # Deduplicate updates
                 latest_updates = {}
                 for u in updates:
                     latest_updates[u['range']] = u
                 updates_to_send = list(latest_updates.values())
                 updates_to_send.sort(key=get_row_num)
-                
+
                 for attempt in range(5):
                     try:
                         clean_payload = [
@@ -863,12 +1298,11 @@ class TypeCPipeline:
                             }
                             for u in updates_to_send
                         ]
-                        await asyncio.wait_for(ws.batch_update(clean_payload, value_input_option='USER_ENTERED'), timeout=120)
+                        await asyncio.wait_for(ws.batch_update(clean_payload, value_input_option='USER_ENTERED'), timeout=15.0)
                         system_logger.info(f"SHEET WRITER FLUSH SUCCESSFUL for {len(updates_to_send)} ranges.")
                         break
                     except Exception as e:
                         if attempt == 3:
-                            # Fallback: Attempt chunked updates (batches of 5) to isolate any single rogue update
                             pipeline_logger.warning(f"Batch flush failed on attempt {attempt+1}: {e}. Falling back to chunked updates...")
                             try:
                                 chunk_size = 5
@@ -882,36 +1316,51 @@ class TypeCPipeline:
                                         for u in sub_chunk
                                     ]
                                     try:
-                                        await asyncio.wait_for(ws.batch_update(sub_payload, value_input_option='USER_ENTERED'), timeout=30)
+                                        await asyncio.wait_for(ws.batch_update(sub_payload, value_input_option='USER_ENTERED'), timeout=15.0)
                                     except Exception as sub_e:
                                         pipeline_logger.error(f"Chunk failed ({[u['range'] for u in sub_chunk]}): {sub_e}")
-                                system_logger.info(f"SHEET WRITER CHUNKED FLUSH COMPLETED.")
+                                system_logger.info("SHEET WRITER CHUNKED FLUSH COMPLETED.")
                                 break
                             except Exception as chunk_err:
                                 pipeline_logger.error(f"Chunked fallback error: {chunk_err}")
                         if attempt == 4:
+                            flush_failed = True
                             pipeline_logger.critical(f"FATAL: All 5 flush attempts failed. Data saved to CSV backup: {e}")
                             raise e
-                        sleep_time = (attempt + 1) * 5
+                        sleep_time = (attempt + 1) * 3
                         pipeline_logger.warning(f"Flush attempt {attempt+1} failed: {e}. Retrying in {sleep_time}s...")
                         await asyncio.sleep(sleep_time)
-                
-                for u in updates_to_send:
-                    match = re.search(r'\d+', u['range'])
-                    if match: processed_indices.add(int(match.group()))
-                
-                if (batch_in or batch_out or batch_calls):
-                    b_in, b_out, b_think, b_rows, b_calls = batch_in, batch_out, batch_think, batch_rows, batch_calls
+
+                async with state_lock:
+                    for u in updates_to_send:
+                        match = re.search(r'\d+', u['range'])
+                        if match:
+                            shared_state["processed_indices"].add(int(match.group()))
+
+                    b_in = shared_state["batch_in"]
+                    b_out = shared_state["batch_out"]
+                    b_think = shared_state["batch_think"]
+                    b_rows = shared_state["batch_rows"]
+                    b_calls = shared_state["batch_calls"]
+                    if b_in or b_out or b_calls:
+                        shared_state["batch_in"] = 0
+                        shared_state["batch_out"] = 0
+                        shared_state["batch_think"] = 0
+                        shared_state["batch_rows"] = 0
+                        shared_state["batch_calls"] = 0
+                    else:
+                        b_in = b_out = b_think = b_rows = b_calls = 0
+
+                if b_in or b_out or b_calls:
                     async def _update_tracking(b_in, b_out, b_think, b_rows, b_calls):
-                        nonlocal _tracking_ws
                         try:
                             try:
                                 t_ws = await _get_tracking_ws()
-                                vals = await t_ws.batch_get(["B2", "B3", "B4", "B5", "B6"])
+                                vals = await asyncio.wait_for(t_ws.batch_get(["B2", "B3", "B4", "B5", "B6"]), timeout=15.0)
                             except Exception:
-                                _tracking_ws = None
+                                shared_state["tracking_ws"] = None
                                 t_ws = await _get_tracking_ws()
-                                vals = await t_ws.batch_get(["B2", "B3", "B4", "B5", "B6"])
+                                vals = await asyncio.wait_for(t_ws.batch_get(["B2", "B3", "B4", "B5", "B6"]), timeout=15.0)
                             curr_in = int(vals[0][0][0]) if vals and vals[0] and vals[0][0] else 0
                             curr_out = int(vals[1][0][0]) if len(vals) > 1 and vals[1] and vals[1][0] else 0
                             curr_think = int(vals[2][0][0]) if len(vals) > 2 and vals[2] and vals[2][0] else 0
@@ -923,69 +1372,79 @@ class TypeCPipeline:
                                 {'range': 'B4', 'values': [[curr_think + b_think]]},
                                 {'range': 'B5', 'values': [[curr_rows + b_rows]]},
                                 {'range': 'B6', 'values': [[curr_calls + b_calls]]}
-                            ], value_input_option='USER_ENTERED'), timeout=30)
+                            ], value_input_option='USER_ENTERED'), timeout=15.0)
                         except Exception as e:
                             pipeline_logger.error(f"TRACKING SHEET ERR: {e}")
-                    
+
                     asyncio.create_task(_update_tracking(b_in, b_out, b_think, b_rows, b_calls))
-                    batch_in, batch_out, batch_think, batch_rows, batch_calls = 0, 0, 0, 0, 0
             except Exception as e:
+                flush_failed = True
                 pipeline_logger.error(f"SHEET WRITER ERR: {e}")
             finally:
-                for _ in updates: r_q.task_done()
+                if metrics:
+                    metrics.record("update", time.time() - t_flush, failed=flush_failed)
+                for _ in updates:
+                    r_q.task_done()
                 updates = []
                 last_flush = time.time()
                 trim_memory()
-                current_completed = success + fail
-                self.report_progress(current_completed, total, success, fail, backlog=(t_q.qsize() if t_q else 0))
-                pipeline_logger.info(f"PROGRESS: {current_completed}/{total} | Success: {success} | Fail: {fail}")
+                async with state_lock:
+                    s_cnt = shared_state["success"]
+                    f_cnt = shared_state["fail"]
+                current_completed = s_cnt + f_cnt
+                self.report_progress(current_completed, total, s_cnt, f_cnt, backlog=(t_q.qsize() if t_q else 0))
+                pipeline_logger.info(f"PROGRESS: {current_completed}/{total} | Success: {s_cnt} | Fail: {f_cnt}")
+
+        def _append_csv(rows_to_write):
+            with open(csv_path, 'a', newline='', encoding='utf-8') as f:
+                csv.writer(f).writerows(rows_to_write)
 
         try:
             while True:
                 try:
-                    # Wait up to 1.0s for an item
                     item = await asyncio.wait_for(r_q.get(), timeout=1.0)
                 except asyncio.TimeoutError:
                     pass
                 else:
-                    # Process items from queue
                     items_to_process = [item]
-                    while not r_q.empty() and len(items_to_process) < 50:
+                    while not r_q.empty() and len(items_to_process) < 25:
                         items_to_process.append(r_q.get_nowait())
-                    
+
                     csv_rows = []
-                    for i in items_to_process:
-                        if isinstance(i, dict):
-                            if i.get('type') == 'progress':
-                                if i.get('is_success'): success += 1
-                                else: fail += 1
-                                r_q.task_done()
-                            elif i.get('type') == 'tokens':
-                                batch_in += i.get('in', 0)
-                                batch_out += i.get('out', 0)
-                                batch_think += i.get('think', 0)
-                                batch_rows += i.get('rows', 0)
-                                batch_calls += i.get('calls', 0)
-                                r_q.task_done()
-                            else:
-                                updates.append(i)
-                                vals = i.get('values', [[]])[0]
-                                csv_rows.append([i.get('range', '')] + [str(v)[:1000] for v in vals])
-                    
+                    async with state_lock:
+                        for i in items_to_process:
+                            if isinstance(i, dict):
+                                if i.get('type') == 'progress':
+                                    if i.get('is_success'):
+                                        shared_state["success"] += 1
+                                    else:
+                                        shared_state["fail"] += 1
+                                    r_q.task_done()
+                                elif i.get('type') == 'tokens':
+                                    shared_state["batch_in"] += i.get('in', 0)
+                                    shared_state["batch_out"] += i.get('out', 0)
+                                    shared_state["batch_think"] += i.get('think', 0)
+                                    shared_state["batch_rows"] += i.get('rows', 0)
+                                    shared_state["batch_calls"] += i.get('calls', 0)
+                                    r_q.task_done()
+                                else:
+                                    updates.append(i)
+                                    vals = i.get('values', [[]])[0]
+                                    csv_rows.append([i.get('range', '')] + [str(v)[:1000] for v in vals])
+
                     if csv_rows:
                         try:
-                            with open(csv_path, 'a', newline='', encoding='utf-8') as f:
-                                writer = csv.writer(f)
-                                writer.writerows(csv_rows)
+                            await asyncio.to_thread(_append_csv, csv_rows)
                         except Exception as e:
                             pipeline_logger.error(f"CSV BACKUP ERR: {e}")
-                
+
                 time_since_flush = time.time() - last_flush
-                if updates and (len(updates) >= 10 or time_since_flush > 5 or (success + fail) == total or self.stop_requested or r_q.empty()):
+                async with state_lock:
+                    completed_now = shared_state["success"] + shared_state["fail"]
+                if updates and (len(updates) >= 25 or time_since_flush >= 3.0 or completed_now == total or self.stop_requested or r_q.empty()):
                     await _flush_to_sheets()
                 else:
-                    current_completed = success + fail
-                    self.report_progress(current_completed, total, success, fail, backlog=(t_q.qsize() if t_q else 0))
+                    self.report_progress(completed_now, total, shared_state["success"], shared_state["fail"], backlog=(t_q.qsize() if t_q else 0))
         except asyncio.CancelledError:
             pipeline_logger.info("Sheet writer cancelled, flushing remaining updates...")
             if updates:
