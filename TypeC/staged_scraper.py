@@ -13,7 +13,7 @@ from sr_common.stealth import get_browser_profile
 from sr_common.utils import SystemHealthMonitor, clean_html, is_parked_domain
 
 logger = logging.getLogger("fetcher")
-_browser_ram_gate = SystemHealthMonitor(mem_threshold=65.0)
+_browser_ram_gate = SystemHealthMonitor(mem_threshold=90.0)
 
 BLOCKED_RESOURCE_TYPES = frozenset(
     ["image", "stylesheet", "font", "media", "object", "texttrack", "manifest", "other"]
@@ -206,6 +206,50 @@ async def _try_scrapling(url: str, timeout_sec: float = 10.0) -> Tuple[bool, str
         return False, "", "", f"Scrapling timeout ({timeout_sec}s)"
     except Exception as e:
         return False, "", "", f"Scrapling err: {str(e)[:120]}"
+
+
+async def fetch_curl_only(domain: str, tier_cache: TierCache) -> Dict:
+    """
+    Stage 1a (40 curl workers): Fast curl-cffi check (10s timeout starting on pickup).
+    Never blocks on Scrapling or Camoufox; hands off failures to browser_q.
+    """
+    url = f"https://{domain}"
+    cached_tier = tier_cache.get(domain)
+    if cached_tier in ("scrapling", "camoufox"):
+        return {"status": "needs_browser", "reason": f"tier_cache -> {cached_tier}"}
+
+    ok, html, cleaned, info, dns_fail = await _try_curl(url, timeout_sec=10.0)
+    if ok:
+        parked, kw = is_parked_domain(html, cleaned)
+        if parked:
+            return {"status": "error", "reason": f"Parked ({kw})", "tier": "curl"}
+        tier_cache.set(domain, "curl")
+        return {"status": "ok", "body": cleaned, "final_url": info, "tier": "curl"}
+    if dns_fail:
+        return {"status": "error", "reason": f"DNS unresolvable: {info}", "tier": "curl"}
+    return {"status": "needs_browser", "reason": info}
+
+
+async def fetch_scrapling_then_camoufox(
+    browser_mgr: BrowserManager, domain: str, tier_cache: TierCache
+) -> Dict:
+    """
+    Stage 1b (3 browser workers): Scrapling (10s) -> Camoufox (15s nav / 20s outer).
+    Timeouts start only when this worker picks up the domain from browser_q.
+    """
+    url = f"https://{domain}"
+    cached_tier = tier_cache.get(domain)
+
+    if cached_tier != "camoufox":
+        ok, html, cleaned, info = await _try_scrapling(url, timeout_sec=10.0)
+        if ok:
+            parked, kw = is_parked_domain(html, cleaned)
+            if parked:
+                return {"status": "error", "reason": f"Parked ({kw})", "tier": "scrapling"}
+            tier_cache.set(domain, "scrapling")
+            return {"status": "ok", "body": cleaned, "final_url": info, "tier": "scrapling"}
+
+    return await fetch_camoufox_tab(browser_mgr, domain, tier_cache, timeout_sec=15.0)
 
 
 async def fetch_curl_then_scrapling(domain: str, tier_cache: TierCache) -> Dict:

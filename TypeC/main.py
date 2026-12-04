@@ -55,15 +55,14 @@ from sr_common.fetcher import StealthFetcher, BrowserManager
 from sr_common.supabase_client import fetch_scraped_content
 from sr_common.stealth import get_browser_profile
 from TypeC.prompt_typec import PROMPT_TYPE_C_TEMPLATE
-from TypeC.staged_scraper import TierCache, fetch_curl_then_scrapling, fetch_camoufox_tab
+from TypeC.staged_scraper import TierCache, fetch_curl_only, fetch_scrapling_then_camoufox
 
-# Staged pipeline pool sizes (replaces the old 5-worker _DYNAMIC_WORKERS cap)
-SCRAPE_WORKERS = 15
+# Staged pipeline pool sizes:
+# 25 fast curl workers -> 3 browser workers (Scrapling + Camoufox) -> 20 NVIDIA LLM workers -> 2 update workers
+SCRAPE_WORKERS = 25
 CAMOFOX_WORKERS = 3
-LLM_WORKERS = 8
+LLM_WORKERS = 20
 UPDATE_WORKERS = 2
-
-gemini_limiter = RateLimiter(2000)
 
 # Configuration
 CONFIG = {
@@ -288,9 +287,9 @@ async def scrape_domain_stage1(browser, row, h_map) -> Dict:
 
 
 async def call_llm_stage1(session, domain: str, body: str, row: list, f_ids: dict, h_map: dict, scraper_used: str, nim_key_manager, nim_semaphore=None) -> Dict:
-    """Stage 1c: Dedicated Parallel LLM Worker.
-    Calls NVIDIA NIM (25s timeout, 1 in-flight per key, retry once on a different key,
-    low max_tokens=600, compact output). Falls back to Gemini if 2 NVIDIA keys fail."""
+    """Stage 1c: Dedicated Parallel NVIDIA NIM Worker.
+    Calls NVIDIA NIM (25s timeout per attempt, 1 in-flight per key, up to 3 attempts
+    on different keys, low max_tokens=600, compact output). NVIDIA-only (no Gemini)."""
     llm_calls = 0
     llm_rows = 1
 
@@ -312,33 +311,18 @@ async def call_llm_stage1(session, domain: str, body: str, row: list, f_ids: dic
             system_instruction=PROMPT_TYPE_C_TEMPLATE,
             temperature=0.0,
             max_tokens=600,
-            max_retries=2,
+            max_retries=3,
             request_timeout=25.0,
             max_in_flight_per_key=1,
         )
     except Exception as e:
         pipeline_logger.warning(f"[LLM] NVIDIA NIM exception for {domain}: {e}")
+        return {"type": "error", "reason": f"LLM failed - {str(e)[:150]}", "scraper_used": scraper_used}
 
-    # Gemini fallback if two NVIDIA keys fail (or NIM returned failure/empty)
     if res_obj is None or not res_obj.success or not res_obj.text or res_obj.text.startswith("Error"):
-        pipeline_logger.warning(f"[LLM] NVIDIA NIM failed for {domain}; falling back to Gemini...")
-        try:
-            res_obj = await asyncio.wait_for(
-                call_gemini_api(
-                    session,
-                    user_p1,
-                    gemini_limiter,
-                    api_key=CONFIG.get("GEMINI_API_KEY"),
-                    system_instruction=PROMPT_TYPE_C_TEMPLATE,
-                ),
-                timeout=25.0,
-            )
-        except asyncio.TimeoutError:
-            pipeline_logger.error(f"[LLM] Gemini fallback timeout (25s) for {domain}")
-            return {"type": "error", "reason": "LLM failed - timeout (NIM + Gemini)", "scraper_used": scraper_used}
-        except Exception as ge:
-            pipeline_logger.error(f"[LLM] Gemini fallback error for {domain}: {ge}")
-            return {"type": "error", "reason": f"LLM failed - {str(ge)[:150]}", "scraper_used": scraper_used}
+        err_detail = res_obj.text[:150] if (res_obj and res_obj.text) else "timeout or empty response"
+        pipeline_logger.error(f"[LLM] NVIDIA NIM failed after retries for {domain}: {err_detail}")
+        return {"type": "error", "reason": f"LLM failed - {err_detail}", "scraper_used": scraper_used}
 
     # Release prompt/body text memory immediately while keeping a short preview for error logging
     prompt_preview = user_p1[:1200]
@@ -726,14 +710,14 @@ class TypeCPipeline:
                         await llm_q.put((idx, row, {"status": "ok", "body": supabase_content, "scraper_used": "Tech Crawler"}))
                         continue
 
-                # Staged curl -> Scrapling (non-blocking w.r.t. Camoufox)
-                scrape_res = await fetch_curl_then_scrapling(domain, tier_cache)
+                # Fast curl-only fetch (10s timeout starting on pickup; non-blocking w.r.t. browsers)
+                scrape_res = await fetch_curl_only(domain, tier_cache)
                 elapsed = time.time() - t0
 
                 if scrape_res["status"] == "ok":
                     metrics.record("scrape", elapsed, failed=False)
                     await llm_q.put((idx, row, {"status": "ok", "body": scrape_res["body"], "scraper_used": "BU"}))
-                elif scrape_res["status"] == "needs_camoufox":
+                elif scrape_res["status"] == "needs_browser":
                     metrics.record("scrape", elapsed, failed=False)
                     await camofox_q.put((idx, row, "BU"))
                 else:
@@ -751,8 +735,8 @@ class TypeCPipeline:
                 scrape_q.task_done()
 
     async def camofox_worker(self, camofox_q, llm_q, update_q, browser_mgr, h_map, tier_cache, metrics, retry_tracker):
-        """Stage 1b (3 dedicated workers, 1 tab each, no semaphore):
-        Hard 15s timeout starting when navigation begins; blocks images/CSS/fonts/video."""
+        """Stage 1b (3 dedicated browser workers):
+        Scrapling (10s) -> Camoufox (15s nav / 20s outer). Timeouts start on pickup, not queue wait."""
         while True:
             try:
                 item = await asyncio.wait_for(camofox_q.get(), timeout=1.0)
@@ -769,7 +753,7 @@ class TypeCPipeline:
             domain = row[h_map["domain"]] if row and "domain" in h_map and len(row) > h_map["domain"] else "Unknown"
             t0 = time.time()
             try:
-                res = await fetch_camoufox_tab(browser_mgr, domain, tier_cache, timeout_sec=15.0)
+                res = await fetch_scrapling_then_camoufox(browser_mgr, domain, tier_cache)
                 elapsed = time.time() - t0
                 if res["status"] == "ok":
                     metrics.record("camoufox", elapsed, failed=False)
