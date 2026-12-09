@@ -24,12 +24,14 @@ from dotenv import load_dotenv
 
 from sr_common.config import settings
 from sr_common.utils import (
-    call_gemini_api, call_tracxn_api, extract_descriptions, 
+    call_tracxn_api, extract_descriptions, 
     get_dynamic_max_workers, SystemHealthMonitor, 
-    GeminiCacheManager, clean_html, is_parked_domain,
+    clean_html, is_parked_domain,
     update_manual_curation_date, is_tc_scraper_mode, col_to_index,
-    reconcile_sheet_gaps, TrackingCacheManager, get_optimized_tcp_connector, trim_memory
+    reconcile_sheet_gaps, get_optimized_tcp_connector, trim_memory
 )
+from sr_common.nim_client import NIMKeyManager, call_nvidia_nim_api
+from TypeC.prompt_typec import PROMPT_TYPE_C_TEMPLATE
 from sr_common.clients import RateLimiter, MultiTierRateLimiter, GoogleSheetsClient
 from sr_common.fetcher import StealthFetcher, BrowserManager
 from sr_common.supabase_client import fetch_scraped_content
@@ -50,8 +52,10 @@ CONFIG = {
     "CREDENTIALS_FILE": os.path.join(os.path.dirname(os.path.abspath(__file__)), "TypeA.json"),
     "MAX_WORKERS": _DYNAMIC_WORKERS,
     "MAX_CONCURRENT_BROWSERS": _DYNAMIC_WORKERS,
-    "GEMINI_API_URL": settings.GEMINI_API_URL,
-    "GEMINI_API_KEY": settings.TYPEA_GEMINI_API_KEY,
+    "NVIDIA_API_URL": settings.NVIDIA_API_URL,
+    "NVIDIA_MODEL": settings.NVIDIA_MODEL,
+    "NVIDIA_KEYS_SHEET_ID": settings.NVIDIA_KEYS_SHEET_ID,
+    "NVIDIA_KEYS_TAB_NAME": settings.NVIDIA_KEYS_TAB_NAME,
     "MAX_PROMPT_SIZE": settings.MAX_PROMPT_SIZE,
     "BATCH_SIZE": settings.BATCH_SIZE,
     "REQUEST_TIMEOUT": settings.REQUEST_TIMEOUT,
@@ -202,7 +206,7 @@ def merge_and_extract_json(input_text, sf_arr=None):
     except (KeyError, TypeError):
         return None
 
-async def process_domain_stage1(browser, session, row, prompts, paths, f_ids, bm_mapping, f_defs, bm_ids, bm_1st_stat, h_map, cache_manager) -> Dict:
+async def process_domain_stage1(browser, session, row, prompts, paths, f_ids, bm_mapping, f_defs, bm_ids, bm_1st_stat, h_map, nim_key_manager) -> Dict:
     domain = row[h_map["domain"]]
     pipeline_logger.info(f"PROCESS START: {domain}")
     
@@ -330,30 +334,32 @@ async def process_domain_stage1(browser, session, row, prompts, paths, f_ids, bm
     # Check length for P1 (> 400 characters)
     p1_coro = None
     if len(p1_content.strip()) > 400:
-        parts_p1 = prompts[0].split("XX")
-        if len(parts_p1) == 2:
-            sys_p1 = parts_p1[0].strip() + "\n\n[DATA PROVIDED BY USER BELOW]\n\n" + parts_p1[1].strip()
-            user_p1 = "URL: " + str(final_url) + "\n\nRaw Content:\n" + p1_content
-            cache_id1 = await cache_manager.get_or_create(session, "prompt_0", sys_p1, ttl="86400s")
-            pipeline_logger.info(f"P1 User Prompt dispatched for {domain} (length: {len(user_p1)} chars)")
-            p1_coro = call_gemini_api(session, user_p1, gemini_limiter, system_instruction=sys_p1, cached_content_name=cache_id1, cache_manager=cache_manager, cache_key="prompt_0")
-            bm_p1_raw = prompts[0].replace("XX", p1_content)
-        else:
-            bm_p1_raw = prompts[0].replace("XX", p1_content)
-            p1_coro = call_gemini_api(session, bm_p1_raw, gemini_limiter)
+        user_p1 = (
+            f"<domain>{domain}</domain>\n\n<website_extract>\n{p1_content}\n</website_extract>\n"
+            f"Respond concisely (SD and LD only, or compact JSON {{\"SD\": \"...\", \"LD\": \"...\"}})."
+        )
+        pipeline_logger.info(f"P1 User Prompt dispatched for {domain} (length: {len(user_p1)} chars)")
+        p1_coro = call_nvidia_nim_api(
+            session, user_p1, nim_key_manager,
+            model=CONFIG["NVIDIA_MODEL"], endpoint=CONFIG["NVIDIA_API_URL"],
+            system_instruction=PROMPT_TYPE_C_TEMPLATE, max_tokens=1024
+        )
     else:
         pipeline_logger.warning(f"PROCESS: P1 content length ({len(p1_content.strip())}) <= 400 for {domain}. Skipping P1 LLM call.")
 
     # Check length for P2 (> 400 characters)
     p2_coro = None
     if has_p2_content and len(p2_content.strip()) > 400:
-        parts_p2 = prompts[0].split("XX")
-        if len(parts_p2) == 2:
-            sys_p2 = parts_p2[0].strip() + "\n\n[DATA PROVIDED BY USER BELOW]\n\n" + parts_p2[1].strip()
-            user_p2 = "Raw Content:\n" + p2_content
-            pipeline_logger.info(f"P2 User Prompt dispatched for {domain} (length: {len(user_p2)} chars)")
-            cache_id2 = await cache_manager.get_or_create(session, "prompt_0", sys_p2, ttl="86400s")
-            p2_coro = call_gemini_api(session, user_p2, gemini_limiter, system_instruction=sys_p2, cached_content_name=cache_id2, cache_manager=cache_manager, cache_key="prompt_0")
+        user_p2 = (
+            f"<domain>{domain}</domain>\n\n<website_extract>\n{p2_content}\n</website_extract>\n"
+            f"Respond concisely (SD and LD only, or compact JSON {{\"SD\": \"...\", \"LD\": \"...\"}})."
+        )
+        pipeline_logger.info(f"P2 User Prompt dispatched for {domain} (length: {len(user_p2)} chars)")
+        p2_coro = call_nvidia_nim_api(
+            session, user_p2, nim_key_manager,
+            model=CONFIG["NVIDIA_MODEL"], endpoint=CONFIG["NVIDIA_API_URL"],
+            system_instruction=PROMPT_TYPE_C_TEMPLATE, max_tokens=1024
+        )
     elif has_p2_content:
         pipeline_logger.info(f"PROCESS: P2 content length ({len(p2_content.strip())}) <= 400 for {domain}. Skipping P2 LLM call.")
     sd, ld1, sd2, ld2 = None, "", None, ""
@@ -432,7 +438,11 @@ async def process_domain_stage1(browser, session, row, prompts, paths, f_ids, bm
     f_entry = bm_mapping.get(feed, {})
     bm_paths_str_1 = f_entry.get("1stLevel_str") or "\n".join([f"{r[0]}. {r[1]} - {r[2]}" for r in f_entry.get("1stLevel", [])])
     bm_p1 = prompts[6].replace("YY", ld_main).replace("XX", f_def).replace("BM_Paths", bm_paths_str_1)
-    res_bm1_obj = await call_gemini_api(session, bm_p1, gemini_limiter)
+    res_bm1_obj = await call_nvidia_nim_api(
+        session, bm_p1, nim_key_manager,
+        model=CONFIG["NVIDIA_MODEL"], endpoint=CONFIG["NVIDIA_API_URL"],
+        max_tokens=1024
+    )
     
     llm_calls += 1
     res_bm1 = res_bm1_obj.text
@@ -465,7 +475,11 @@ async def process_domain_stage1(browser, session, row, prompts, paths, f_ids, bm
         if filt:
             bm_paths_str_2 = "\n".join([" ".join(map(str, r)) for r in filt])
             bm_p2 = prompts[7].replace("XX", ld_main).replace("BM_Paths", bm_paths_str_2)
-            res_bm2_obj = await call_gemini_api(session, bm_p2, gemini_limiter)
+            res_bm2_obj = await call_nvidia_nim_api(
+                session, bm_p2, nim_key_manager,
+                model=CONFIG["NVIDIA_MODEL"], endpoint=CONFIG["NVIDIA_API_URL"],
+                max_tokens=1024
+            )
             
             llm_calls += 1
             res_bm2 = res_bm2_obj.text
@@ -531,11 +545,18 @@ async def process_domain_stage1(browser, session, row, prompts, paths, f_ids, bm
         if len(parts_sf) == 2:
             sys_sf = parts_sf[0].strip() + "\n\n[DATA PROVIDED BY USER BELOW]\n\n" + parts_sf[1].strip()
             user_sf = parts_sf[0].strip() + "\n\n" + ld_main
-            cache_id_sf = await cache_manager.get_or_create(session, "prompt_8", sys_sf, ttl="86400s")
-            flags_obj = await call_gemini_api(session, user_sf, gemini_limiter, api_key=CONFIG["GEMINI_API_KEY"], system_instruction=sys_sf, cached_content_name=cache_id_sf, cache_manager=cache_manager, cache_key="prompt_8")
+            flags_obj = await call_nvidia_nim_api(
+                session, user_sf, nim_key_manager,
+                model=CONFIG["NVIDIA_MODEL"], endpoint=CONFIG["NVIDIA_API_URL"],
+                system_instruction=sys_sf, max_tokens=1024
+            )
         else:
             sf_prompt_raw = prompts[8].replace("XX", ld_main)
-            flags_obj = await call_gemini_api(session, sf_prompt_raw, gemini_limiter, api_key=CONFIG["GEMINI_API_KEY"])
+            flags_obj = await call_nvidia_nim_api(
+                session, sf_prompt_raw, nim_key_manager,
+                model=CONFIG["NVIDIA_MODEL"], endpoint=CONFIG["NVIDIA_API_URL"],
+                max_tokens=1024
+            )
         llm_calls += 1
         flags_text = flags_obj.text
         
@@ -726,7 +747,13 @@ class TypeAPipeline:
             if len(row) > h_map["skip"] and row[h_map["skip"]] == "Yes": continue
             filtered_data_rows.append((idx, row))
 
-        cache_manager = TrackingCacheManager(settings.TYPEA_GEMINI_API_KEY, stats_filepath=os.path.join(LOGS_DIR, "cache_stats.json"))
+        nim_key_manager = NIMKeyManager(
+            sheet_id=CONFIG.get("NVIDIA_KEYS_SHEET_ID"),
+            tab_name=CONFIG.get("NVIDIA_KEYS_TAB_NAME", "SS keys"),
+            credentials_file=CONFIG["CREDENTIALS_FILE"]
+        )
+        await nim_key_manager.load_keys_from_sheet()
+        pipeline_logger.info(f"NIM: Initialized NIMKeyManager with {nim_key_manager.total_keys} keys from sheet")
         async with aiohttp.ClientSession(connector=get_optimized_tcp_connector()) as session:
             work_queue, result_queue, tracxn_queue = asyncio.Queue(), asyncio.Queue(), asyncio.Queue()
             for item in filtered_data_rows:
@@ -741,13 +768,13 @@ class TypeAPipeline:
             ]
 
             if self.mode == "phase2":
-                tasks = [asyncio.create_task(self.domain_worker(work_queue, result_queue, tracxn_queue, None, session, prompts, paths, f_ids, bm_mapping, f_defs, bm_ids, bm_1st_stat, h_map, cache_manager)) for _ in range(CONFIG["MAX_WORKERS"])]
+                tasks = [asyncio.create_task(self.domain_worker(work_queue, result_queue, tracxn_queue, None, session, prompts, paths, f_ids, bm_mapping, f_defs, bm_ids, bm_1st_stat, h_map, nim_key_manager)) for _ in range(CONFIG["MAX_WORKERS"])]
                 await asyncio.gather(*tasks, return_exceptions=True)
             else:
                 browser_mgr = BrowserManager(max_navigations=150)
                 try:
                     pipeline_logger.info(f"Starting continuous streaming pipeline for {len(filtered_data_rows)} domains with {CONFIG['MAX_WORKERS']} workers")
-                    tasks = [asyncio.create_task(self.domain_worker(work_queue, result_queue, tracxn_queue, browser_mgr, session, prompts, paths, f_ids, bm_mapping, f_defs, bm_ids, bm_1st_stat, h_map, cache_manager)) for _ in range(CONFIG["MAX_WORKERS"])]
+                    tasks = [asyncio.create_task(self.domain_worker(work_queue, result_queue, tracxn_queue, browser_mgr, session, prompts, paths, f_ids, bm_mapping, f_defs, bm_ids, bm_1st_stat, h_map, nim_key_manager)) for _ in range(CONFIG["MAX_WORKERS"])]
                     await asyncio.gather(*tasks, return_exceptions=True)
                 finally:
                     await browser_mgr.close()
@@ -827,7 +854,7 @@ class TypeAPipeline:
                 pass
             await asyncio.sleep(1.0)
 
-    async def domain_worker(self, w_q, r_q, t_q, browser, session, prompts, paths, f_ids, bm_mapping, f_defs, bm_ids, bm_1st_stat, h_map, cache_manager):
+    async def domain_worker(self, w_q, r_q, t_q, browser, session, prompts, paths, f_ids, bm_mapping, f_defs, bm_ids, bm_1st_stat, h_map, nim_key_manager):
         monitor = SystemHealthMonitor()
         import random
         # Jitter start to prevent CPU storm
@@ -874,11 +901,11 @@ class TypeAPipeline:
                 else:
                     try:
                         res = await asyncio.wait_for(
-                            process_domain_stage1(browser, session, row, prompts, paths, f_ids, bm_mapping, f_defs, bm_ids, bm_1st_stat, h_map, cache_manager),
-                            timeout=75.0
+                            process_domain_stage1(browser, session, row, prompts, paths, f_ids, bm_mapping, f_defs, bm_ids, bm_1st_stat, h_map, nim_key_manager),
+                            timeout=85.0
                         )
                     except asyncio.TimeoutError:
-                        pipeline_logger.error(f"DOMAIN TIMEOUT: {domain} exceeded 75s Stage 1 budget")
+                        pipeline_logger.error(f"DOMAIN TIMEOUT: {domain} exceeded 85s Stage 1 budget")
                         res = {"type": "error", "reason": "Timeout", "scraper_used": "BU"}
                 
                 if "tokens" in res:

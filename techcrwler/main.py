@@ -619,8 +619,8 @@ def is_valid_job_id(job_id: str) -> bool:
 # ----------------- DECOUPLED PIPELINE ARCHITECTURE --------------------
 
 # Polling schedule constants
-POLL_1_DELAY_SECONDS = 45 * 60        # 45 minutes after job creation (1st poll)
-POLL_2_DELAY_SECONDS = 90 * 60        # 90 minutes after job creation (2nd poll / re-poll)
+POLL_1_DELAY_SECONDS = 15 * 60        # 15 minutes after job creation (1st poll)
+POLL_2_DELAY_SECONDS = 30 * 60        # 30 minutes after job creation (2nd poll / re-poll)
 MAX_POLLS_PER_JOB = 2
 
 @dataclass
