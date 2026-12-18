@@ -205,225 +205,230 @@ def merge_and_extract_json(input_text, sf_arr=None):
 async def process_domain_stage1(browser, session, row, prompts, paths, f_ids, bm_mapping, f_defs, bm_ids, bm_1st_stat, h_map, cache_manager) -> Dict:
     domain = row[h_map["domain"]]
     pipeline_logger.info(f"PROCESS START: {domain}")
-    
-    raw_data_col = h_map.get("raw_data")
-    raw_data = row[raw_data_col] if raw_data_col is not None and len(row) > raw_data_col else ""
-    
-    scraper_used = "Manual"
-    if raw_data.strip():
-        pipeline_logger.info(f"PROCESS: Found raw data for {domain}, skipping scrape.")
-        final_url = f"https://{domain}"
-        combined = raw_data.strip()
-        p1_content = combined
-        p2_content = ""
-        has_p2_content = False
-    else:
-        # Check Scraper Type from row (Col AB = index 27 standard, or index 28 shifted)
-        scraper_idx = h_map.get("scraper_idx")
-        if scraper_idx is None:
-            scraper_col = h_map.get("scraper_col", "AB")
-            scraper_idx = col_to_index(scraper_col)
-        raw_scraper_type = row[scraper_idx].strip() if len(row) > scraper_idx else ""
-        use_tc = is_tc_scraper_mode(raw_scraper_type)
 
-        combined = None
-        if use_tc:
-            # TC Mode: Check Supabase (Tech Crawler)
-            supabase_content = await fetch_scraped_content(domain)
-            if supabase_content:
-                final_url = f"https://{domain}"
-                combined = supabase_content
-                scraper_used = "Tech Crawler"
-                pipeline_logger.info(f"DATASOURCE: {domain} → Tech Crawler (Supabase, {len(combined)} chars)")
-                p1_content = combined
-                p2_content = ""
-                has_p2_content = False
-            else:
-                pipeline_logger.info(f"DATASOURCE: {domain} → BU (built-in scraper fallback from TC miss)")
+    ld_idx = h_map.get("ld1", 10)
+    sd_idx = h_map.get("sd", 9)
+    ld2_idx = h_map.get("ld2", 11)
+    provided_ld = row[ld_idx].strip() if len(row) > ld_idx and row[ld_idx] else ""
+    provided_sd = row[sd_idx].strip() if len(row) > sd_idx and row[sd_idx] else ""
+    provided_ld2 = row[ld2_idx].strip() if len(row) > ld2_idx and row[ld2_idx] else ""
 
-        # BU Mode (or TC miss fallback): run built-in StealthFetcher
-        if not combined:
-            scraper_used = "BU"
-            if not use_tc:
-                pipeline_logger.info(f"DATASOURCE: {domain} → BU (built-in scraper)")
-            html, final_url, reason = await fetcher.fetch(browser, f"https://{domain}")
-
-            if html is None:
-                pipeline_logger.error(f"PROCESS FAILED: {domain} | Reason: {reason}")
-                return {"type": "error", "reason": reason, "scraper_used": scraper_used}
-            if len(html) < 300:
-                pipeline_logger.error(f"PROCESS FAILED: {domain} | Reason: Low Content ({len(html)} chars)")
-                return {"type": "error", "reason": "Low Content", "scraper_used": scraper_used}
-            
-            home_text = await clean_html(html)
-            parked, kw = is_parked_domain(html, home_text)
-            if parked:
-                pipeline_logger.warning(f"PROCESS FAILED: {domain} | Reason: Parked ({kw})")
-                return {"type": "error", "reason": "Parked", "scraper_used": scraper_used}
-            
-            links = extract_links(html, final_url)
-            
-            target_urls = []
-            scraped_urls = {final_url}
-            url_to_group_idx = {}
-            for i, group in enumerate(paths):
-                for p in group:
-                    m = next((l for l in links if p in l and l not in scraped_urls), None)
-                    if m:
-                        target_urls.append(m)
-                        scraped_urls.add(m)
-                        url_to_group_idx[m] = i
-                        break
-            
-            about_text = ""
-            other_texts = []
-            
-            if target_urls:
-                pipeline_logger.info(f"PROCESS: Fetching {len(target_urls)} sub-pages for {domain} concurrently (bounded)")
-                sub_sem = asyncio.Semaphore(3)
-
-                async def _fetch_sub(u_target):
-                    async with sub_sem:
-                        try:
-                            sub_res = await asyncio.wait_for(fetcher.fetch(browser, u_target), timeout=15.0)
-                            if sub_res and sub_res[0]:
-                                cleaned_sub = await clean_html(sub_res[0])
-                                return u_target, cleaned_sub
-                        except Exception as se:
-                            pipeline_logger.warning(f"PROCESS: Sub-page fetch failed for {u_target}: {se}")
-                        return u_target, ""
-
-                sub_results = await asyncio.gather(*[_fetch_sub(u) for u in target_urls])
-                for u_target, cleaned in sub_results:
-                    if cleaned:
-                        g_idx = url_to_group_idx.get(u_target, -1)
-                        if g_idx == 0 and not about_text:
-                            about_text = cleaned
-                        else:
-                            other_texts.append(cleaned)
-            
-            # P1 gets home and about page content
-            p1_content_parts = [home_text]
-            if about_text:
-                p1_content_parts.append(about_text)
-            p1_content = "\n\n".join(p1_content_parts)
-            
-            # P2 gets the rest of the pages
-            p2_content = "\n\n".join(other_texts)
-            has_p2_content = len(p2_content.strip()) > 100
-            
-            # Combined body results is still used for overall length logging
-            body_results = [home_text]
-            if about_text:
-                body_results.append(about_text)
-            body_results.extend(other_texts)
-            combined = "\n\n".join(body_results)
-            
-    pipeline_logger.info(f"PROCESS: Combined body length: {len(combined)} | Source: {scraper_used}")
     llm_calls = 0
     llm_rows = 1
     tokens = {"in": 0, "out": 0, "think": 0}
     think_text = ""
-    sd, ld1, ld2 = "", "", ""
-    _ = ""
-    
-    # Check length for P1 (> 400 characters)
-    p1_coro = None
-    if len(p1_content.strip()) > 400:
-        parts_p1 = prompts[0].split("XX")
-        if len(parts_p1) == 2:
-            sys_p1 = parts_p1[0].strip() + "\n\n[DATA PROVIDED BY USER BELOW]\n\n" + parts_p1[1].strip()
-            user_p1 = "URL: " + str(final_url) + "\n\nRaw Content:\n" + p1_content
-            cache_id1 = await cache_manager.get_or_create(session, "prompt_0", sys_p1, ttl="86400s")
-            pipeline_logger.info(f"P1 User Prompt dispatched for {domain} (length: {len(user_p1)} chars)")
-            p1_coro = call_gemini_api(session, user_p1, gemini_limiter, system_instruction=sys_p1, cached_content_name=cache_id1, cache_manager=cache_manager, cache_key="prompt_0")
-            bm_p1_raw = prompts[0].replace("XX", p1_content)
-        else:
-            bm_p1_raw = prompts[0].replace("XX", p1_content)
-            p1_coro = call_gemini_api(session, bm_p1_raw, gemini_limiter)
+    res_p1 = ""
+
+    if provided_ld:
+        pipeline_logger.info(f"PROCESS: Found pre-filled LD in Col K for {domain} ({len(provided_ld)} chars), skipping scrape & SD/LD generation.")
+        scraper_used = "Manual LD"
+        combined = provided_ld
+        sd = provided_sd
+        ld1 = provided_ld
+        ld2 = provided_ld2
+        ld_main = f"{ld1}\n\n{ld2}".strip()
     else:
-        pipeline_logger.warning(f"PROCESS: P1 content length ({len(p1_content.strip())}) <= 400 for {domain}. Skipping P1 LLM call.")
+        raw_data_col = h_map.get("raw_data")
+        raw_data = row[raw_data_col] if raw_data_col is not None and len(row) > raw_data_col else ""
+        
+        scraper_used = "Manual"
+        if raw_data.strip():
+            pipeline_logger.info(f"PROCESS: Found raw data for {domain}, skipping scrape.")
+            final_url = f"https://{domain}"
+            combined = raw_data.strip()
+            p1_content = combined
+            p2_content = ""
+            has_p2_content = False
+        else:
+            # Check Scraper Type from row (Col AB = index 27 standard, or index 28 shifted)
+            scraper_idx = h_map.get("scraper_idx")
+            if scraper_idx is None:
+                scraper_col = h_map.get("scraper_col", "AB")
+                scraper_idx = col_to_index(scraper_col)
+            raw_scraper_type = row[scraper_idx].strip() if len(row) > scraper_idx else ""
+            use_tc = is_tc_scraper_mode(raw_scraper_type)
 
-    # Check length for P2 (> 400 characters)
-    p2_coro = None
-    if has_p2_content and len(p2_content.strip()) > 400:
-        parts_p2 = prompts[0].split("XX")
-        if len(parts_p2) == 2:
-            sys_p2 = parts_p2[0].strip() + "\n\n[DATA PROVIDED BY USER BELOW]\n\n" + parts_p2[1].strip()
-            user_p2 = "Raw Content:\n" + p2_content
-            pipeline_logger.info(f"P2 User Prompt dispatched for {domain} (length: {len(user_p2)} chars)")
-            cache_id2 = await cache_manager.get_or_create(session, "prompt_0", sys_p2, ttl="86400s")
-            p2_coro = call_gemini_api(session, user_p2, gemini_limiter, system_instruction=sys_p2, cached_content_name=cache_id2, cache_manager=cache_manager, cache_key="prompt_0")
-    elif has_p2_content:
-        pipeline_logger.info(f"PROCESS: P2 content length ({len(p2_content.strip())}) <= 400 for {domain}. Skipping P2 LLM call.")
-    sd, ld1, sd2, ld2 = None, "", None, ""
-    res_p1, res_p2 = "", ""
-    if p1_coro and p2_coro:
-        res_p1_obj, res_p2_obj = await asyncio.gather(p1_coro, p2_coro)
-        llm_calls += 2
-        
-        res_p1 = res_p1_obj.text
-        # pipeline_logger.info(f"GEMINI P1 RESPONSE for {domain}:\n{res_p1}")
-        in1, out1, think1 = res_p1_obj.prompt_tokens, res_p1_obj.candidate_tokens, res_p1_obj.thinking_tokens
-        if res_p1_obj.thinking_text: think_text += f"P1:\n{res_p1_obj.thinking_text}\n"
-        
-        tokens["in"] += in1; tokens["out"] += out1; tokens["think"] += think1
-        sd, ld1 = extract_descriptions(res_p1)
-        
-        res_p2 = res_p2_obj.text
-        # pipeline_logger.info(f"GEMINI P2 RESPONSE for {domain}:\n{res_p2}")
-        in2, out2, think2 = res_p2_obj.prompt_tokens, res_p2_obj.candidate_tokens, res_p2_obj.thinking_tokens
-        if res_p2_obj.thinking_text: think_text += f"P2:\n{res_p2_obj.thinking_text}\n"
-        
-        tokens["in"] += in2; tokens["out"] += out2; tokens["think"] += think2
-        sd2, ld2 = extract_descriptions(res_p2)
-    elif p1_coro:
-        res_p1_obj = await p1_coro
-        llm_calls += 1
-        
-        res_p1 = res_p1_obj.text
-        # pipeline_logger.info(f"GEMINI P1 RESPONSE for {domain}:\n{res_p1}")
-        in1, out1, think1 = res_p1_obj.prompt_tokens, res_p1_obj.candidate_tokens, res_p1_obj.thinking_tokens
-        if res_p1_obj.thinking_text: think_text += f"P1:\n{res_p1_obj.thinking_text}\n"
-        
-        tokens["in"] += in1; tokens["out"] += out1; tokens["think"] += think1
-        sd, ld1 = extract_descriptions(res_p1)
-    elif p2_coro:
-        res_p2_obj = await p2_coro
-        llm_calls += 1
-        
-        res_p2 = res_p2_obj.text
-        # pipeline_logger.info(f"GEMINI P2 RESPONSE for {domain}:\n{res_p2}")
-        in2, out2, think2 = res_p2_obj.prompt_tokens, res_p2_obj.candidate_tokens, res_p2_obj.thinking_tokens
-        if res_p2_obj.thinking_text: think_text += f"P2:\n{res_p2_obj.thinking_text}\n"
-        
-        tokens["in"] += in2; tokens["out"] += out2; tokens["think"] += think2
-        sd, ld2 = extract_descriptions(res_p2)
-        ld1 = ld2
+            combined = None
+            if use_tc:
+                # TC Mode: Check Supabase (Tech Crawler)
+                supabase_content = await fetch_scraped_content(domain)
+                if supabase_content:
+                    final_url = f"https://{domain}"
+                    combined = supabase_content
+                    scraper_used = "Tech Crawler"
+                    pipeline_logger.info(f"DATASOURCE: {domain} → Tech Crawler (Supabase, {len(combined)} chars)")
+                    p1_content = combined
+                    p2_content = ""
+                    has_p2_content = False
+                else:
+                    pipeline_logger.info(f"DATASOURCE: {domain} → BU (built-in scraper fallback from TC miss)")
 
-    # pipeline_logger.error(f"SD AND LD: {sd} | {ld1}")
+            # BU Mode (or TC miss fallback): run built-in StealthFetcher
+            if not combined:
+                scraper_used = "BU"
+                if not use_tc:
+                    pipeline_logger.info(f"DATASOURCE: {domain} → BU (built-in scraper)")
+                html, final_url, reason = await fetcher.fetch(browser, f"https://{domain}")
 
+                if html is None:
+                    pipeline_logger.error(f"PROCESS FAILED: {domain} | Reason: {reason}")
+                    return {"type": "error", "reason": reason, "scraper_used": scraper_used}
+                if len(html) < 300:
+                    pipeline_logger.error(f"PROCESS FAILED: {domain} | Reason: Low Content ({len(html)} chars)")
+                    return {"type": "error", "reason": "Low Content", "scraper_used": scraper_used}
+                
+                home_text = await clean_html(html)
+                parked, kw = is_parked_domain(html, home_text)
+                if parked:
+                    pipeline_logger.warning(f"PROCESS FAILED: {domain} | Reason: Parked ({kw})")
+                    return {"type": "error", "reason": "Parked", "scraper_used": scraper_used}
+                
+                links = extract_links(html, final_url)
+                
+                target_urls = []
+                scraped_urls = {final_url}
+                url_to_group_idx = {}
+                for i, group in enumerate(paths):
+                    for p in group:
+                        m = next((l for l in links if p in l and l not in scraped_urls), None)
+                        if m:
+                            target_urls.append(m)
+                            scraped_urls.add(m)
+                            url_to_group_idx[m] = i
+                            break
+                
+                about_text = ""
+                other_texts = []
+                
+                if target_urls:
+                    pipeline_logger.info(f"PROCESS: Fetching {len(target_urls)} sub-pages for {domain} concurrently (bounded)")
+                    sub_sem = asyncio.Semaphore(3)
 
-    if sd == "NO_DATA" or sd =="PARKED_LLM" or sd =="" or sd == None:
-        if sd2 is not None and sd2 != "NO_DATA" and sd2 != "PARKED_LLM" and sd2 !="":
-            sd = sd2
+                    async def _fetch_sub(u_target):
+                        async with sub_sem:
+                            try:
+                                sub_res = await asyncio.wait_for(fetcher.fetch(browser, u_target), timeout=15.0)
+                                if sub_res and sub_res[0]:
+                                    cleaned_sub = await clean_html(sub_res[0])
+                                    return u_target, cleaned_sub
+                            except Exception as se:
+                                pipeline_logger.warning(f"PROCESS: Sub-page fetch failed for {u_target}: {se}")
+                            return u_target, ""
+
+                    sub_results = await asyncio.gather(*[_fetch_sub(u) for u in target_urls])
+                    for u_target, cleaned in sub_results:
+                        if cleaned:
+                            g_idx = url_to_group_idx.get(u_target, -1)
+                            if g_idx == 0 and not about_text:
+                                about_text = cleaned
+                            else:
+                                other_texts.append(cleaned)
+                
+                # P1 gets home and about page content
+                p1_content_parts = [home_text]
+                if about_text:
+                    p1_content_parts.append(about_text)
+                p1_content = "\n\n".join(p1_content_parts)
+                
+                # P2 gets the rest of the pages
+                p2_content = "\n\n".join(other_texts)
+                has_p2_content = len(p2_content.strip()) > 100
+                
+                # Combined body results is still used for overall length logging
+                body_results = [home_text]
+                if about_text:
+                    body_results.append(about_text)
+                body_results.extend(other_texts)
+                combined = "\n\n".join(body_results)
+                
+        pipeline_logger.info(f"PROCESS: Combined body length: {len(combined)} | Source: {scraper_used}")
+        sd, ld1, ld2 = "", "", ""
+        _ = ""
+        
+        # Check length for P1 (> 400 characters)
+        p1_coro = None
+        if len(p1_content.strip()) > 400:
+            parts_p1 = prompts[0].split("XX")
+            if len(parts_p1) == 2:
+                sys_p1 = parts_p1[0].strip() + "\n\n[DATA PROVIDED BY USER BELOW]\n\n" + parts_p1[1].strip()
+                user_p1 = "URL: " + str(final_url) + "\n\nRaw Content:\n" + p1_content
+                cache_id1 = await cache_manager.get_or_create(session, "prompt_0", sys_p1, ttl="86400s")
+                pipeline_logger.info(f"P1 User Prompt dispatched for {domain} (length: {len(user_p1)} chars)")
+                p1_coro = call_gemini_api(session, user_p1, gemini_limiter, system_instruction=sys_p1, cached_content_name=cache_id1, cache_manager=cache_manager, cache_key="prompt_0")
+                bm_p1_raw = prompts[0].replace("XX", p1_content)
+            else:
+                bm_p1_raw = prompts[0].replace("XX", p1_content)
+                p1_coro = call_gemini_api(session, bm_p1_raw, gemini_limiter)
+        else:
+            pipeline_logger.warning(f"PROCESS: P1 content length ({len(p1_content.strip())}) <= 400 for {domain}. Skipping P1 LLM call.")
+
+        # Check length for P2 (> 400 characters)
+        p2_coro = None
+        if has_p2_content and len(p2_content.strip()) > 400:
+            parts_p2 = prompts[0].split("XX")
+            if len(parts_p2) == 2:
+                sys_p2 = parts_p2[0].strip() + "\n\n[DATA PROVIDED BY USER BELOW]\n\n" + parts_p2[1].strip()
+                user_p2 = "Raw Content:\n" + p2_content
+                pipeline_logger.info(f"P2 User Prompt dispatched for {domain} (length: {len(user_p2)} chars)")
+                cache_id2 = await cache_manager.get_or_create(session, "prompt_0", sys_p2, ttl="86400s")
+                p2_coro = call_gemini_api(session, user_p2, gemini_limiter, system_instruction=sys_p2, cached_content_name=cache_id2, cache_manager=cache_manager, cache_key="prompt_0")
+        elif has_p2_content:
+            pipeline_logger.info(f"PROCESS: P2 content length ({len(p2_content.strip())}) <= 400 for {domain}. Skipping P2 LLM call.")
+        sd, ld1, sd2, ld2 = None, "", None, ""
+        res_p2 = ""
+        if p1_coro and p2_coro:
+            res_p1_obj, res_p2_obj = await asyncio.gather(p1_coro, p2_coro)
+            llm_calls += 2
+            
+            res_p1 = res_p1_obj.text
+            in1, out1, think1 = res_p1_obj.prompt_tokens, res_p1_obj.candidate_tokens, res_p1_obj.thinking_tokens
+            if res_p1_obj.thinking_text: think_text += f"P1:\n{res_p1_obj.thinking_text}\n"
+            
+            tokens["in"] += in1; tokens["out"] += out1; tokens["think"] += think1
+            sd, ld1 = extract_descriptions(res_p1)
+            
+            res_p2 = res_p2_obj.text
+            in2, out2, think2 = res_p2_obj.prompt_tokens, res_p2_obj.candidate_tokens, res_p2_obj.thinking_tokens
+            if res_p2_obj.thinking_text: think_text += f"P2:\n{res_p2_obj.thinking_text}\n"
+            
+            tokens["in"] += in2; tokens["out"] += out2; tokens["think"] += think2
+            sd2, ld2 = extract_descriptions(res_p2)
+        elif p1_coro:
+            res_p1_obj = await p1_coro
+            llm_calls += 1
+            
+            res_p1 = res_p1_obj.text
+            in1, out1, think1 = res_p1_obj.prompt_tokens, res_p1_obj.candidate_tokens, res_p1_obj.thinking_tokens
+            if res_p1_obj.thinking_text: think_text += f"P1:\n{res_p1_obj.thinking_text}\n"
+            
+            tokens["in"] += in1; tokens["out"] += out1; tokens["think"] += think1
+            sd, ld1 = extract_descriptions(res_p1)
+        elif p2_coro:
+            res_p2_obj = await p2_coro
+            llm_calls += 1
+            
+            res_p2 = res_p2_obj.text
+            in2, out2, think2 = res_p2_obj.prompt_tokens, res_p2_obj.candidate_tokens, res_p2_obj.thinking_tokens
+            if res_p2_obj.thinking_text: think_text += f"P2:\n{res_p2_obj.thinking_text}\n"
+            
+            tokens["in"] += in2; tokens["out"] += out2; tokens["think"] += think2
+            sd, ld2 = extract_descriptions(res_p2)
             ld1 = ld2
-    # pipeline_logger.error(f"SD AND LD: {sd} | {ld1}")
 
-    if sd == "NO_DATA" :
-        # pipeline_logger.warning(f"PROCESS FAILED: {domain} | Reason: Insufficient content (AI reported NO_DATA)")
-        return {"type": "error", "reason": "Low content(Gemini ran)", "tokens": tokens, "llm_calls": llm_calls, "llm_rows": llm_rows, "scraper_used": scraper_used}
-    if sd == "PARKED_LLM" :
-        # pipeline_logger.warning(f"PROCESS FAILED: {domain} | Reason: Parked (AI reported PARKED_LLM)")
-        return {"type": "error", "reason": "Parked", "tokens": tokens, "llm_calls": llm_calls, "llm_rows": llm_rows, "scraper_used": scraper_used}
+        if sd == "NO_DATA" or sd =="PARKED_LLM" or sd =="" or sd == None:
+            if sd2 is not None and sd2 != "NO_DATA" and sd2 != "PARKED_LLM" and sd2 !="":
+                sd = sd2
+                ld1 = ld2
 
+        if sd == "NO_DATA" :
+            return {"type": "error", "reason": "Low content(Gemini ran)", "tokens": tokens, "llm_calls": llm_calls, "llm_rows": llm_rows, "scraper_used": scraper_used}
+        if sd == "PARKED_LLM" :
+            return {"type": "error", "reason": "Parked", "tokens": tokens, "llm_calls": llm_calls, "llm_rows": llm_rows, "scraper_used": scraper_used}
 
-
-    if not sd or not ld1:
-        # pipeline_logger.error(f"PROCESS FAILED: {domain} | Reason: LLM failed to generate descriptions | {sd} | {ld1}")
-        return {"type": "error", "reason": "Low content(Scraper ran)", "tokens": tokens, "llm_calls": llm_calls, "llm_rows": llm_rows, "scraper_used": scraper_used}
-    
-    ld_main = f"{ld1}\n\n{ld2}"
+        if not sd or not ld1:
+            return {"type": "error", "reason": "Low content(Scraper ran)", "tokens": tokens, "llm_calls": llm_calls, "llm_rows": llm_rows, "scraper_used": scraper_used}
+        
+        ld_main = f"{ld1}\n\n{ld2}"
     feed = row[h_map["feed"]].split(" : ")[1] if " : " in row[h_map["feed"]] else row[h_map["feed"]]
     f_id, f_def = f_ids.get(feed, ""), f_defs.get(feed, "")
     
@@ -517,12 +522,8 @@ async def process_domain_stage1(browser, session, row, prompts, paths, f_ids, bm
         
     ht_existing = [t.strip() for t in row[tags_idx].split(",")] if len(row) > tags_idx and row[tags_idx] else []
     ht_list = []
-    
-    user_added_sd_ld = False
     for h in ht_existing:
-        if h and h.lower() == "bu_llm_sd_ld":
-            user_added_sd_ld = True
-        elif h and h.lower() not in [x.lower() for x in ht_list]:
+        if h and h.lower() not in [x.lower() for x in ht_list]:
             ht_list.append(h)
             
     sfarray =[]
@@ -549,16 +550,6 @@ async def process_domain_stage1(browser, session, row, prompts, paths, f_ids, bm
             
     sf_val = json.dumps(sfarray) if sfarray else ""
 
-    ht_extracted = ""
-    ht_m = re.search(r"Hashtags?:\s*(.*?)(?=\n|$)", res_p1, re.IGNORECASE)
-    if ht_m:
-        ht_extracted = ht_m.group(1).strip()
-        for h in ht_extracted.split(","):
-            if h.strip() and h.strip().lower() not in [x.lower() for x in ht_list] and h.strip().lower() not in ["none", "n/a", "na", "-", ""]:
-                ht_list.append(h.strip())
-                
-    if not user_added_sd_ld and "bu_llm_sd_ld" not in ht_list:
-        ht_list.append("bu_llm_sd_ld")
     ht_val = ", ".join(ht_list)
 
     pipeline_logger.info(f"PROCESS SUCCESS: {domain} | BM: {bm_name_final}")
@@ -705,7 +696,13 @@ class TypeAPipeline:
             obj["1stLevel_serial_map"] = {int(r[0]): r[1] for r in obj.get("1stLevel", [])}
 
         pipeline_logger.info("Connecting to Prompts & Feed Owner sheets...")
-        prompts = [r[1] for r in (await (await (await gc.open_by_key(CONFIG["PROMPTS_SHEET_ID"])).worksheet("Prompts")).get_values())[1:10]]
+        p_values = await (await (await gc.open_by_key(CONFIG["PROMPTS_SHEET_ID"])).worksheet("Prompts")).get_values()
+        prompts = [r[1] for r in p_values[1:10]]
+        # Type A BM1 & BM2 prompts from cells B26 (Row 26) & B27 (Row 27) (replacing B8 & B9)
+        if len(p_values) > 25 and len(p_values[25]) > 1 and p_values[25][1].strip():
+            prompts[6] = p_values[25][1]
+        if len(p_values) > 26 and len(p_values[26]) > 1 and p_values[26][1].strip():
+            prompts[7] = p_values[26][1]
         f_ids = {r[0]: r[1] for r in (await (await (await gc.open_by_key(CONFIG["FEED_OWNER_SHEET_ID"])).worksheet("Feed Owner Details")).get_values())}
         
         pipeline_logger.info("Connecting to Feed Definition sheets...")
@@ -977,7 +974,7 @@ class TypeAPipeline:
                 async def update_dp():
                     sd = res.get("sd") if is_success else None
                     ld = res.get("ld1") if is_success else None
-                    if sd and ld and sd != "NO_DATA" and sd != "PARKED_LLM":
+                    if ld and sd != "NO_DATA" and sd != "PARKED_LLM":
                         hashtags = list(initial_hashtags)
                         
                         special_flags_raw = res.get("sf")
@@ -988,23 +985,14 @@ class TypeAPipeline:
                         except json.JSONDecodeError:
                             sf_array = []
                         
-                        if "bu_llm_sd_ld" not in hashtags:
-                            hashtags.append("bu_llm_sd_ld")
-                        if is_full_success:
-                            if "bu_Internal_SRprocess_TypeA" not in hashtags:
-                                hashtags.append("bu_Internal_SRprocess_TypeA")
-                            hashtags = [h for h in hashtags if h.lower() != "bu_llm_sr_incorrectprediction"]
-                        else:
-                            if "bu_llm_sr_incorrectprediction" not in hashtags:
-                                hashtags.append("bu_llm_sr_incorrectprediction")
-                            
                         payload = {
                             "id": dp_id, 
                             "description": {"value": ld}, 
-                            "shortDescription": {"value": sd}, 
                             "keywords": {"value": {"HASHTAGS": hashtags}}, 
                             "publishingDepth": {"value": "Pub 2 - Partial"}
                         }
+                        if sd:
+                            payload["shortDescription"] = {"value": sd}
                         if sf_array:
                             payload["specialFlags"] = {"value": sf_array}
                         
@@ -1013,15 +1001,6 @@ class TypeAPipeline:
                         return await call_tracxn_api(session, "https://platform.tracxn.com/data/entities/2.0/domain-profile", tracxn_limiter, json_data=payload, headers=HEADERS)
                     else:
                         hashtags = list(initial_hashtags)
-                        fail_reason = res.get('reason', 'Failed') if not is_success else ''
-
-                        if fail_reason.startswith("Missing"):
-                            if "bu_llm_sr_incorrectprediction" not in hashtags:
-                                hashtags.append("bu_llm_sr_incorrectprediction")
-                        else:
-                            if "bu_llm_sr_lowwebscrap" not in hashtags:
-                                hashtags.append("bu_llm_sr_lowwebscrap")
-
                         res["hashtags"] = ", ".join(hashtags)
 
                         payload = {
