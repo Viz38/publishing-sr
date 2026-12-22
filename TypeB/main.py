@@ -223,9 +223,8 @@ async def process_domain_stage1(browser, session, row, prompts, paths, f_ids, bm
     pipeline_logger.info(f"PROCESS START: {domain}")
 
     ld_idx = h_map.get("ld", 9)
-    sd_idx = h_map.get("sd", 8)
     provided_ld = row[ld_idx].strip() if len(row) > ld_idx and row[ld_idx] else ""
-    provided_sd = row[sd_idx].strip() if len(row) > sd_idx and row[sd_idx] else ""
+    provided_sd = ""
 
     llm_calls = 0
     llm_rows = 1
@@ -657,10 +656,10 @@ class TypeBPipeline:
                 date_str = datetime.now().strftime("%d-%b-%Y")
                 await r_q.put({'range': f"A{idx}", 'values': [[date_str]]})
                 if self.mode == "phase2":
-                    sd, ld, dp_id, funnel_id = row[h_map["sd"]], row[h_map["ld"]], row[h_map["dp_id"]], row[h_map["funnel_id"]]
+                    sd, ld, dp_id, funnel_id = "", row[h_map["ld"]], row[h_map["dp_id"]], row[h_map["funnel_id"]]
                     r1_idx = ord(h_map["r1"]) - ord('A')
                     scrap_stat = row[r1_idx] if len(row) > r1_idx else ""
-                    if not (sd and ld and dp_id and funnel_id and scrap_stat.startswith("Yes")):
+                    if not (ld and dp_id and scrap_stat.startswith("Yes")):
                         existing_reason = scrap_stat.strip()
                         if existing_reason and not existing_reason.startswith("Yes"):
                             res = {"type": "failed", "reason": existing_reason}
@@ -703,7 +702,8 @@ class TypeBPipeline:
                         r1, r2, r3 = h_map["r1"], h_map["r2"], h_map["r3"]
                         r3_end = "W" if r3 == "U" else "X"
                         
-                        await r_q.put({'range': f"{r1}{idx}:{r2}{idx}", 'values': [[f"Yes: {res.get('body_len', 0)}", res["sd"], res["ld"], res["feedcheck"], res["bm_res"], res["bm_name"], res["bm_id"], hash_stat, res["feed_id"], res.get("sf", "")]]})
+                        tpid_col_val = row[8] if len(row) > 8 and row[8] else res["sd"]
+                        await r_q.put({'range': f"{r1}{idx}:{r2}{idx}", 'values': [[f"Yes: {res.get('body_len', 0)}", tpid_col_val, res["ld"], res["feedcheck"], res["bm_res"], res["bm_name"], res["bm_id"], hash_stat, res["feed_id"], res.get("sf", "")]]})
                         await r_q.put({'range': f"{r3}{idx}:{r3_end}{idx}", 'values': [[res["tokens"]["in"], res["tokens"]["out"], res["tokens"].get("think", 0)]]})
 
                         scraper_col = h_map.get("scraper_col", "Y")
@@ -804,32 +804,16 @@ class TypeBPipeline:
                             sf_array = []
 
                         tags = list(hashtags)
+                        # if is_full_success and sf_array:
+                        if not any(h.lower() == "llm_bm_sf_new_v1" for h in tags):
+                            tags.append("llm_BM_SF_new_v1")
                         res["hashtags"] = tags
                         payload = {
                             "id": dp_id, 
-                            # "description": {"value": ld}, 
-                            "keywords": {"value": {"HASHTAGS": tags}}, 
-                            "publishingDepth": {"value": "Pub 2 - Partial"}
+                            "keywords": {"value": {"HASHTAGS": tags}}
                         }
-                        # if sd:
-                        #     payload["shortDescription"] = {"value": sd}
                         if sf_array:
                             payload["specialFlags"] = {"value": sf_array}
-                        
-                        try:
-                            eh_status, eh_res = await call_tracxn_api(
-                                session, 
-                                f"https://platform.tracxn.com/data/edithistory/edits/DOMAIN_PROFILE/{dp_id}", 
-                                tracxn_limiter, method="get", headers=HEADERS
-                            )
-                            if eh_status == 200 and isinstance(eh_res, list):
-                                for item_eh in eh_res:
-                                    a_name = item_eh.get("attributeName")
-                                    if a_name in ("foundedYear", "companyLocation") and item_eh.get("createdBy") == "publish.edits@tracxn.com":
-                                        payload[a_name] = {"value": None}
-                                        pipeline_logger.info(f"BOT CLEANUP: Clearing {a_name} for {domain}")
-                        except Exception as eh_err:
-                            pipeline_logger.error(f"Failed to fetch edit history for {domain}: {eh_err}")
                             
                         return await call_tracxn_api(session, "https://platform.tracxn.com/data/entities/2.0/domain-profile", tracxn_limiter, method="put", json_data=payload, headers=HEADERS)
                     else:
@@ -843,59 +827,21 @@ class TypeBPipeline:
                         return await call_tracxn_api(session, "https://platform.tracxn.com/data/entities/2.0/domain-profile", tracxn_limiter, method="put", json_data=payload, headers=HEADERS)
                     
                 async def update_bm():
-                    f_id = res.get("feed_id") or f_ids.get(res.get("bm_name")) or f_ids.get(row[3] if len(row) > 3 else "")
-                    if is_full_success and f_id:
-                        return await call_tracxn_api(session, "https://platform.tracxn.com/data/entities/3.0/w/theme-company-association", tracxn_limiter, method="put", json_data={"object": {"themeId": f_id, "status": "PUBLISHED", "businessModelId": res["bm_id"], "companyId": dp_id}, "opType": "Update"}, headers=HEADERS)
+                    tpid = row[8].strip() if len(row) > 8 and row[8] else ""
+                    if is_full_success and tpid:
+                        payload = {
+                            "object": {
+                                "id": tpid,
+                                "businessModelId": res["bm_id"],
+                                "status": "PUBLISHED"
+                            },
+                            "opType": "Correction"
+                        }
+                        return await call_tracxn_api(session, "https://platform.tracxn.com/data/entities/3.0/w/theme-company-association", tracxn_limiter, method="put", json_data=payload, headers=HEADERS)
                     return 200, None
                     
                 async def update_funnel(feed_status):
-                    if is_full_success:
-                        f_id_to_move = "5dc5863a2799a51cc0ff30e2"
-                    else:
-                        if not is_success:
-                            fail_reason = res.get('reason', 'Failed')
-                        else:
-                            fail_reason = "Missing BM match"
-                            
-                        sd_check = res.get("sd") if is_success else None
-                        is_low_webscrap = (
-                            not is_success or sd_check in (None, "", "NO_DATA", "PARKED_LLM")
-                        ) and not fail_reason.startswith("Missing")
-                        
-                        if is_low_webscrap:
-                            # Low webscraping/parked issues snooze
-                            As, _ = await call_tracxn_api(session, "https://platform.tracxn.com/data/funnel-action/force-assign", tracxn_limiter, method="put", json_data={"funnelId": funnel_id, "domainProfileId": dp_id, "sourceDetails": {"source": "Write API"}, "comment": "This is done by Write API"}, headers=HEADERS)
-                            if As in (200, 201):
-                                Snooz_noweb, _ = await call_tracxn_api(session, "https://platform.tracxn.com/data/funnel-action/snooze", tracxn_limiter, method="put", json_data={"funnelId": funnel_id, "domainProfileId": dp_id, "snoozeMethod": {"type": "period", "value": "180"}, "sourceDetails": {"source": "Write API"}, "comment": "This is done by Write API"}, headers=HEADERS)
-                                if Snooz_noweb in (200,201):
-                                    return "Snoozed"
-                                else:
-                                    return "Snooze Failed"
-                            else:
-                                return "Assign Failed"
-                        else:
-                            # Irrelevant / prediction failure cases: only move if hashtag was already present
-                            if has_incorrect_pred_tag:
-                                As, _ = await call_tracxn_api(session, "https://platform.tracxn.com/data/funnel-action/force-assign", tracxn_limiter, method="put", json_data={"funnelId": funnel_id, "domainProfileId": dp_id, "sourceDetails": {"source": "Write API"}, "comment": "This is done by Write API"}, headers=HEADERS)
-                                if As in (200, 201):
-                                    Snooz_noweb, _ = await call_tracxn_api(session, "https://platform.tracxn.com/data/funnel-action/snooze", tracxn_limiter, method="put", json_data={"funnelId": funnel_id, "domainProfileId": dp_id, "snoozeMethod": {"type": "period", "value": "180"}, "sourceDetails": {"source": "Write API"}, "comment": "This is done by Write API"}, headers=HEADERS)
-                                    if Snooz_noweb in (200,201):
-                                        return "Snoozed"
-                                    else:
-                                        return "Snooze Failed"
-                                else:
-                                    return "Assign Failed"
-                            else:
-                                f_id_to_move = "64197f01a6dcff6572453ead"
-
-                    As, _ = await call_tracxn_api(session, "https://platform.tracxn.com/data/funnel-action/force-assign", tracxn_limiter, method="put", json_data={"funnelId": funnel_id, "domainProfileId": dp_id, "sourceDetails": {"source": "Write API"}, "comment": "This is done by Write API"}, headers=HEADERS)
-                    if As in (200, 201):
-                        ms, _ = await call_tracxn_api(session, "https://platform.tracxn.com/data/funnel-action/move", tracxn_limiter, method="put", json_data={"funnelId": funnel_id, "domainProfileId": dp_id, "movedTo": [f_id_to_move], "sourceDetails": {"source": "Write API"}}, headers=HEADERS)
-                        if ms == 400 and f_id_to_move == "5dc5863a2799a51cc0ff30e2":
-                            # ms2, _ = await call_tracxn_api(session, "https://platform.tracxn.com/data/funnel-action/move", tracxn_limiter, method="put", json_data={"funnelId": funnel_id, "domainProfileId": dp_id, "movedTo": ["64197f01a6dcff6572453ead"], "sourceDetails": {"source": "Write API"}}, headers=HEADERS)
-                            return "Done"
-                        return ms
-                    return "Assign Failed"
+                    return "Done"
                     
                 (s1, _), (s2, _) = await asyncio.gather(update_dp(), update_bm())
                 ms = await update_funnel(s2)
@@ -924,18 +870,20 @@ class TypeBPipeline:
                 
                 sd = res.get("sd") if is_success else None
                 ld = res.get("ld") if is_success else None
-                if sd and ld and sd != "NO_DATA" and sd != "PARKED_LLM":
-                    sdld = "Done" if s1 in (200, 201) else ("Duplicate/Already Moved" if s1 == 422 else ("Funnel State Conflicts" if s1 == 400 else f"Err {s1}"))
+                if ld and sd != "NO_DATA" and sd != "PARKED_LLM":
+                    sdld = "Done" if s1 in (200, 201) else ("Duplicate/Already Moved" if s1 == 422 else f"Err {s1}")
                 else:
                     sdld = not_updated_text
                     
                 if is_full_success:
-                    bm = "Done" if s2 in (200, 201) else ("Duplicate/Already Moved" if s2 == 422 else ("Funnel State Conflicts" if s2 == 400 else str(s2)))
+                    bm = "Done" if s2 in (200, 201) else ("Duplicate/Already Moved" if s2 == 422 else f"Err {s2}")
                 else:
                     bm = not_updated_text
                     
                 if ms in (200, 201):
                     fun = "Sent discovery" if not is_full_success else "Done"
+                elif ms == "Done":
+                    fun = "Done"
                 elif ms == "Snoozed":
                     fun = "Snoozed"
                 elif ms == "Snooze Failed":
