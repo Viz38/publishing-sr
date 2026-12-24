@@ -428,70 +428,81 @@ async def process_domain_stage1(browser, session, row, prompts, paths, f_ids, bm
             return {"type": "error", "reason": "Low content(Scraper ran)", "tokens": tokens, "llm_calls": llm_calls, "llm_rows": llm_rows, "scraper_used": scraper_used}
         
         ld_main = f"{ld1}\n\n{ld2}"
-    feed = row[h_map["feed"]].split(" : ")[1] if " : " in row[h_map["feed"]] else row[h_map["feed"]]
+    raw_feed = row[h_map["feed"]].strip() if len(row) > h_map["feed"] and row[h_map["feed"]] else ""
+    feed = raw_feed.split(" : ")[1].strip() if " : " in raw_feed else raw_feed
     f_id, f_def = f_ids.get(feed, ""), f_defs.get(feed, "")
     
     # BM Logic
-    pipeline_logger.info(f"PROCESS: Running BM prediction for {domain}")
-    f_entry = bm_mapping.get(feed, {})
-    bm_paths_str_1 = f_entry.get("1stLevel_str") or "\n".join([f"{r[0]}. {r[1]} - {r[2]}" for r in f_entry.get("1stLevel", [])])
-    bm_p1 = prompts[6].replace("YY", ld_main).replace("XX", f_def).replace("BM_Paths", bm_paths_str_1)
-    res_bm1_obj = await call_gemini_api(session, bm_p1, gemini_limiter)
-    
-    llm_calls += 1
-    res_bm1 = res_bm1_obj.text
-    pipeline_logger.debug(f"PROCESS: BM1 Response generated ({len(res_bm1)} chars)")
-    in3, out3, think3 = res_bm1_obj.prompt_tokens, res_bm1_obj.candidate_tokens, res_bm1_obj.thinking_tokens
-    if res_bm1_obj.thinking_text: think_text += f"BM1:\n{res_bm1_obj.thinking_text}\n"
-    tokens["in"] += in3; tokens["out"] += out3; tokens["think"] += think3
-    
-    bm_name_1 = "No Results"
-    if not res_bm1.strip().lower().startswith(("no results", "no_results", "no result")):
-        serial_to_bm_1 = f_entry.get("1stLevel_serial_map") or {int(r[0]): r[1] for r in f_entry.get("1stLevel", [])}
-        m = re.search(r'\b\d+\b', res_bm1)
-        if m:
-            serial_num_1 = int(m.group(0))
-            bm_name_1 = serial_to_bm_1.get(serial_num_1, "No Results")
-    
+    bm_p1, res_bm1, bm_p2, res_bm2 = "", "", "", ""
     bm_name_final, bm_id_final = "No BM matched", "No ID"
-    bm_p2, res_bm2 = "", ""
-    
-    # Pre-fallback to 1st level if it's Live. BM2 will overwrite this if successful.
-    if bm_name_1 != "No Results" and bm_1st_stat.get(bm_name_1) == "Live":
-        bm_name_final, bm_id_final = bm_name_1, bm_ids.get(bm_name_1, "No ID")
-        
-    f_bms2 = bm_mapping.get(feed, {}).get("2ndLevel", [])
-    if f_bms2:
-        bm_p2 = prompts[7].replace("XX", ld_main)
 
-    if bm_name_1 != "No Results" and f_bms2:
-        filt = [s for s in f_bms2 if s[2].lower().startswith(bm_name_1.lower())]
-        if filt:
-            bm_paths_str_2 = "\n".join([" ".join(map(str, r)) for r in filt])
-            bm_p2 = prompts[7].replace("XX", ld_main).replace("BM_Paths", bm_paths_str_2)
-            res_bm2_obj = await call_gemini_api(session, bm_p2, gemini_limiter)
+    if not feed:
+        pipeline_logger.info(f"PROCESS: Col D (feed) is empty for {domain}, skipping BM prediction (SF only).")
+    else:
+        pipeline_logger.info(f"PROCESS: Running BM prediction for {domain}")
+        f_entry = bm_mapping.get(feed, {})
+        bm_paths_str_1 = f_entry.get("1stLevel_str") or "\n".join([f"{r[0]}. {r[1]} - {r[2]}" for r in f_entry.get("1stLevel", [])])
+        bm_p1 = prompts[6].replace("YY", ld_main).replace("XX", f_def).replace("BM_Paths", bm_paths_str_1)
+        res_bm1_obj = await call_gemini_api(session, bm_p1, gemini_limiter)
+        
+        llm_calls += 1
+        res_bm1 = res_bm1_obj.text
+        pipeline_logger.debug(f"PROCESS: BM1 Response generated ({len(res_bm1)} chars)")
+        in3, out3, think3 = res_bm1_obj.prompt_tokens, res_bm1_obj.candidate_tokens, res_bm1_obj.thinking_tokens
+        if res_bm1_obj.thinking_text: think_text += f"BM1:\n{res_bm1_obj.thinking_text}\n"
+        tokens["in"] += in3; tokens["out"] += out3; tokens["think"] += think3
+        
+        bm_name_1 = "No Results"
+        if not res_bm1.strip().lower().startswith(("no results", "no_results", "no result")):
+            serial_to_bm_1 = f_entry.get("1stLevel_serial_map") or {int(r[0]): r[1] for r in f_entry.get("1stLevel", [])}
+            m = re.search(r'\b\d+\b', res_bm1)
+            if m:
+                serial_num_1 = int(m.group(0))
+                bm_name_1 = serial_to_bm_1.get(serial_num_1, "No Results")
+        
+        # Pre-fallback to 1st level if it's Live. BM2 will overwrite this if successful.
+        if bm_name_1 != "No Results" and bm_1st_stat.get(bm_name_1) == "Live":
+            bm_name_final, bm_id_final = bm_name_1, bm_ids.get(bm_name_1, "No ID")
             
-            llm_calls += 1
-            res_bm2 = res_bm2_obj.text
-            pipeline_logger.debug(f"PROCESS: BM2 Response generated ({len(res_bm2)} chars)")
-            in4, out4, think4 = res_bm2_obj.prompt_tokens, res_bm2_obj.candidate_tokens, res_bm2_obj.thinking_tokens
-            if res_bm2_obj.thinking_text: think_text += f"BM2:\n{res_bm2_obj.thinking_text}\n"
-            tokens["in"] += in4; tokens["out"] += out4; tokens["think"] += think4
-            if res_bm2.strip().lower().startswith(("no results", "no_results", "no result")):
-                if bm_1st_stat.get(bm_name_1) == "Live":
-                    bm_name_final = bm_name_1
-                    bm_id_final = bm_ids.get(bm_name_1, "No ID")
+        f_bms2 = bm_mapping.get(feed, {}).get("2ndLevel", [])
+        if f_bms2:
+            bm_p2 = prompts[7].replace("XX", ld_main)
+
+        if bm_name_1 != "No Results" and f_bms2:
+            filt = [s for s in f_bms2 if s[2].lower().startswith(bm_name_1.lower())]
+            if filt:
+                bm_paths_str_2 = "\n".join([" ".join(map(str, r)) for r in filt])
+                bm_p2 = prompts[7].replace("XX", ld_main).replace("BM_Paths", bm_paths_str_2)
+                res_bm2_obj = await call_gemini_api(session, bm_p2, gemini_limiter)
+                
+                llm_calls += 1
+                res_bm2 = res_bm2_obj.text
+                pipeline_logger.debug(f"PROCESS: BM2 Response generated ({len(res_bm2)} chars)")
+                in4, out4, think4 = res_bm2_obj.prompt_tokens, res_bm2_obj.candidate_tokens, res_bm2_obj.thinking_tokens
+                if res_bm2_obj.thinking_text: think_text += f"BM2:\n{res_bm2_obj.thinking_text}\n"
+                tokens["in"] += in4; tokens["out"] += out4; tokens["think"] += think4
+                if res_bm2.strip().lower().startswith(("no results", "no_results", "no result")):
+                    if bm_1st_stat.get(bm_name_1) == "Live":
+                        bm_name_final = bm_name_1
+                        bm_id_final = bm_ids.get(bm_name_1, "No ID")
+                    else:
+                        bm_name_final = "No BM matched"
+                        bm_id_final = "No ID"
                 else:
-                    bm_name_final = "No BM matched"
-                    bm_id_final = "No ID"
-            else:
-                serial_to_bm_2 = {int(s[0]): s[2] for s in filt}
-                m2 = re.search(r'\b\d+\b', res_bm2)
-                if m2:
-                    serial_num_2 = int(m2.group(0))
-                    bm_name_final = serial_to_bm_2.get(serial_num_2, "No BM matched")
-                    if bm_name_final != "No BM matched":
-                        bm_id_final = bm_ids.get(bm_name_final, "No ID")
+                    serial_to_bm_2 = {int(s[0]): s[2] for s in filt}
+                    m2 = re.search(r'\b\d+\b', res_bm2)
+                    if m2:
+                        serial_num_2 = int(m2.group(0))
+                        bm_name_final = serial_to_bm_2.get(serial_num_2, "No BM matched")
+                        if bm_name_final != "No BM matched":
+                            bm_id_final = bm_ids.get(bm_name_final, "No ID")
+                        else:
+                            if bm_1st_stat.get(bm_name_1) == "Live":
+                                bm_name_final = bm_name_1
+                                bm_id_final = bm_ids.get(bm_name_1, "No ID")
+                            else:
+                                bm_name_final = "No BM matched"
+                                bm_id_final = "No ID"
                     else:
                         if bm_1st_stat.get(bm_name_1) == "Live":
                             bm_name_final = bm_name_1
@@ -499,13 +510,6 @@ async def process_domain_stage1(browser, session, row, prompts, paths, f_ids, bm
                         else:
                             bm_name_final = "No BM matched"
                             bm_id_final = "No ID"
-                else:
-                    if bm_1st_stat.get(bm_name_1) == "Live":
-                        bm_name_final = bm_name_1
-                        bm_id_final = bm_ids.get(bm_name_1, "No ID")
-                    else:
-                        bm_name_final = "No BM matched"
-                        bm_id_final = "No ID"
 
     is_full_success = bm_id_final != "No ID" and f_id != ""
     
@@ -526,7 +530,7 @@ async def process_domain_stage1(browser, session, row, prompts, paths, f_ids, bm
             ht_list.append(h)
             
     sfarray =[]
-    if is_full_success and len(prompts) > 8:
+    if len(prompts) > 8:
         parts_sf = prompts[8].split("XX")
         if len(parts_sf) == 2:
             sys_sf = parts_sf[0].strip() + "\n\n[DATA PROVIDED BY USER BELOW]\n\n" + parts_sf[1].strip()

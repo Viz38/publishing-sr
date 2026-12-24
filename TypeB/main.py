@@ -323,12 +323,15 @@ async def process_domain_stage1(browser, session, row, prompts, paths, f_ids, bm
             pipeline_logger.error(f"PROCESS FAILED: {domain} | Reason: LLM failed to generate descriptions")
             return {"type": "error", "reason": "LLM failed - missing descriptions: " + res_p1[:200], "tokens": tokens, "llm_calls": llm_calls, "llm_rows": llm_rows}
     
-    feed = row[h_map["feed"]].split(" : ")[1] if " : " in row[h_map["feed"]] else row[h_map["feed"]]
+    raw_feed = row[h_map["feed"]].strip() if len(row) > h_map["feed"] and row[h_map["feed"]] else ""
+    feed = raw_feed.split(" : ")[1].strip() if " : " in raw_feed else raw_feed
     f_id, f_def = f_ids.get(feed, ""), f_defs.get(feed, "")
     
-    pipeline_logger.info(f"PROCESS: Running BM prediction for {domain}")
     bm_res, bm_name, bm_id, f_chk, in2, out2, think2 = "", "", None, "No", 0, 0, 0
-    if feed in bm_paths:
+    if not feed:
+        pipeline_logger.info(f"PROCESS: Col D (feed) is empty for {domain}, skipping BM prediction (SF only).")
+    elif feed in bm_paths:
+        pipeline_logger.info(f"PROCESS: Running BM prediction for {domain}")
         bm_entry = bm_paths[feed]
         bm_paths_str = bm_entry.get("str") or "\n".join([" ".join(map(str, r)) for r in bm_entry.get("data", [])])
         bm_p = prompts[3].replace("XX", ld).replace("BMPathstr", bm_paths_str).replace("YY", f_def)
@@ -365,7 +368,7 @@ async def process_domain_stage1(browser, session, row, prompts, paths, f_ids, bm
         pfsf_arr = [{"specialFlagName": x} for x in flags]
 
     sfarray = []
-    if is_full_success and len(prompts) > 9 and prompts[9]:
+    if len(prompts) > 9 and prompts[9]:
         parts_sf = prompts[9].split("XX")
         if len(parts_sf) == 2:
             sys_sf = parts_sf[0].strip() + "\n\n[DATA PROVIDED BY USER BELOW]\n\n" + parts_sf[1].strip()
